@@ -20,7 +20,7 @@ const TRAVERSAL_COST = 1.0;
 
 export interface BVH {
   /** Packed node data; use a Uint32Array view on `.buffer` for the u32 slots. */
-  nodes: Float32Array;
+  nodes: Float32Array<ArrayBuffer>;
   nodeCount: number;
   /** `order[i]` = original primitive index stored at leaf slot i. */
   order: Uint32Array;

@@ -151,6 +151,9 @@ How to use this file:
 
 ### Fixed
 
+- `npm run typecheck` and the library's type build pass again with current TypeScript:
+  GPU upload arrays are typed `Float32Array<ArrayBuffer>`, and the tests have their
+  own `tsconfig.json` with Node's types.
 - **Streaks behind bright things while moving**, such as the Cornell box
   light or the sun disk. Bright HDR history took over 100 frames to fade.
   While the camera or lighting moves, every pixel's history luminance is now

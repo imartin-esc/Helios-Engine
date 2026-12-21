@@ -11,19 +11,19 @@ export const LIGHT_FLOATS = 4;
 
 /** Flattened, BVH-ordered scene data ready to upload to the GPU. */
 export interface CompiledScene {
-  triangles: Float32Array;
+  triangles: Float32Array<ArrayBuffer>;
   triangleCount: number;
-  bvhNodes: Float32Array;
+  bvhNodes: Float32Array<ArrayBuffer>;
   bvhNodeCount: number;
   bvhDepth: number;
-  materials: Float32Array;
+  materials: Float32Array<ArrayBuffer>;
   materialList: Material[];
-  lights: Float32Array;
+  lights: Float32Array<ArrayBuffer>;
   lightCount: number;
   /** Σ luminance(Le) · area · π over emissive triangles (total emitted power, luminance units). */
   lightPower: number;
   /** vec4 per entry: [0] = (scene centre, scene radius), [1..] = bounding spheres of transmissive meshes. */
-  casters: Float32Array;
+  casters: Float32Array<ArrayBuffer>;
   casterCount: number;
   buildTimeMs: number;
 }

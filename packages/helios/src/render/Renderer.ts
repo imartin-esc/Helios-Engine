@@ -56,7 +56,7 @@ export class Renderer {
 
   private sceneSignature = '';
   private compiled: CompiledScene | null = null;
-  private materialData: Float32Array | null = null;
+  private materialData: Float32Array<ArrayBuffer> | null = null;
   private imageSignature = '';
   private environmentSignature = '';
   private autoEV: number | null = null;

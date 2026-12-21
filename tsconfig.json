@@ -15,5 +15,5 @@
     "noUnusedLocals": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["packages/*/src", "examples", "tests"]
+  "include": ["packages/*/src", "examples"]
 }

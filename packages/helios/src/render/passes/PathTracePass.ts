@@ -80,7 +80,7 @@ export class PathTracePass {
     this.bindGroups.clear();
   }
 
-  uploadMaterials(data: Float32Array): void {
+  uploadMaterials(data: Float32Array<ArrayBuffer>): void {
     if (this.materialBuffer && this.materialBuffer.size === data.byteLength) {
       this.device.queue.writeBuffer(this.materialBuffer, 0, data);
       return;
@@ -206,7 +206,7 @@ export class PathTracePass {
     return photons;
   }
 
-  private createStorage(label: string, data: Float32Array): GPUBuffer {
+  private createStorage(label: string, data: Float32Array<ArrayBuffer>): GPUBuffer {
     const buffer = this.device.createBuffer({
       label,
       size: Math.max(16, data.byteLength),
