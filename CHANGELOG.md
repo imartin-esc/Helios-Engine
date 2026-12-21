@@ -18,6 +18,8 @@ How to use this file:
 
 ### Added
 
+- Docker setup that builds the example gallery and serves it as static files
+  (live at experiments.isaacmartin.dev/helios-engine), and a `package-lock.json`.
 - **Temporal reprojection.** Moving the camera no longer throws away the
   accumulated image. Each pixel's primary hit is projected into the previous
   view, and history is resampled from neighbours whose G-buffer matches (same

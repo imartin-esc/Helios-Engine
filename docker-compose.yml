@@ -1,0 +1,22 @@
+# Runs the Helios examples on the Raspberry Pi behind the experiments hub at
+# https://experiments.isaacmartin.dev/helios-engine/
+# Update: git pull && docker compose up -d --build
+name: helios-engine
+
+services:
+  helios-engine:
+    build: .
+    image: helios-engine:latest
+    container_name: helios-engine
+    restart: unless-stopped
+    # No published ports: the experiments hub proxies /helios-engine/ to it.
+    networks: [experiments]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+networks:
+  experiments:
+    external: true  # created by the experiments hub stack

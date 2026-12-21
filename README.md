@@ -41,6 +41,20 @@ No npm? The zero-dependency server strips TypeScript on the fly:
 node scripts/serve.mjs   # -> http://localhost:5173/examples/
 ```
 
+## Running the examples on a server
+
+The examples are live at
+[experiments.isaacmartin.dev/helios-engine](https://experiments.isaacmartin.dev/helios-engine/).
+They build to static files, so the server needs no GPU: rendering happens in each
+visitor's browser. The Docker image builds the gallery and serves it with Caddy on
+port 80 of the external `experiments` network:
+
+```bash
+git pull && docker compose up -d --build
+```
+
+WebGPU only works on HTTPS pages (or `localhost`), so put it behind a TLS proxy.
+
 ## Using the engine
 
 ```ts
