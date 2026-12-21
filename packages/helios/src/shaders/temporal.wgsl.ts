@@ -1,0 +1,274 @@
+import { commonWGSL } from './common.wgsl.ts';
+
+export const TEMPORAL_WORKGROUP = 8;
+
+/**
+ * Temporal accumulation with reprojection.
+ *
+ * - Static camera: history is read from the same pixel and averaged exactly
+ *   (alpha = spp / totalSamples), so the image converges to the same result
+ *   as plain progressive accumulation.
+ * - Moving camera: each pixel's primary hit is projected into the previous
+ *   view. History is resampled bilinearly from the taps whose previous G-buffer
+ *   matches (same material, similar normal, same plane), and its length is
+ *   capped so lighting stays responsive. Disoccluded pixels start fresh.
+ * - Lighting changed (e.g. the sun moving): history is kept but capped the
+ *   same way, so animated lighting stays smooth instead of restarting.
+ *
+ * It also tracks luminance moments to estimate per-pixel variance, which
+ * drives the edge-stopping of the spatial denoiser (SVGF, Schied et al. 2017).
+ *
+ * history[pixel * 2 + 0] = (mean radiance, accumulated samples)
+ * history[pixel * 2 + 1] = (mean luminance, mean luminance², accumulated frames, 0)
+ * filterOut[pixel]       = (demodulated radiance, variance of the mean)
+ */
+export const temporalWGSL = /* wgsl */ `
+${commonWGSL}
+
+struct TemporalUniforms {
+  prevPos: vec3f,     cameraMoved: u32,
+  prevRight: vec3f,   reset: u32,
+  prevUp: vec3f,      maxHistory: f32,
+  prevForward: vec3f, prevTanHalf: f32,
+  resolution: vec2u,  lightingChanged: u32, pad1: u32,
+  pixelAngle: f32,    prevAspect: f32, pad2: f32, pad3: f32,
+}
+
+@group(0) @binding(0) var<uniform> params: TemporalUniforms;
+@group(0) @binding(1) var<storage, read> current: array<vec4f>;
+@group(0) @binding(2) var<storage, read> gbuffer: array<vec4f>;
+@group(0) @binding(3) var<storage, read> gbufferPrev: array<vec4f>;
+@group(0) @binding(4) var<storage, read> historyPrev: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> historyOut: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> filterOut: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> outputColor: array<vec4f>;
+
+/**
+ * Material id used for matching pixels. Pixels seen through glass or mirrors
+ * (id >= 4096, see writeGBuffer) match by the glass/mirror object only: the
+ * surface seen in it changes from frame to frame at rims, and treating that as
+ * a disocclusion made rims flicker with fresh, noisy samples.
+ */
+fn matGroup(m: f32) -> f32 {
+  return select(m, floor(m / 4096.0) * 4096.0, m >= 4096.0);
+}
+
+fn toYCoCg(c: vec3f) -> vec3f {
+  return vec3f(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+fn fromYCoCg(c: vec3f) -> vec3f {
+  return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+fn planeTolerance(depth: f32, refracted: bool) -> f32 {
+  return (depth * params.pixelAngle * 4.0 + depth * 0.01) * select(1.0, 8.0, refracted);
+}
+
+/** Spatial estimate of per-frame luminance variance, for pixels with short history. */
+fn spatialVariance(p: vec2i, pos: vec3f, n: vec3f, mat: f32, depth: f32, refracted: bool) -> f32 {
+  let res = vec2i(params.resolution);
+  var m1 = 0.0;
+  var m2 = 0.0;
+  var w = 0.0;
+  let tol = planeTolerance(depth, refracted) * 2.0;
+  for (var dy = -2; dy <= 2; dy++) {
+    for (var dx = -2; dx <= 2; dx++) {
+      let q = p + vec2i(dx, dy);
+      if (any(q < vec2i(0)) || any(q >= res)) { continue; }
+      let j = u32(q.y) * params.resolution.x + u32(q.x);
+      let g0 = gbuffer[j * 3u];
+      let g1 = gbuffer[j * 3u + 1u];
+      if (matGroup(g1.w) != matGroup(mat) || dot(g1.xyz, n) < 0.8 || abs(dot(n, g0.xyz - pos)) > tol) { continue; }
+      let l = luminance(current[j].rgb / gbuffer[j * 3u + 2u].rgb);
+      m1 += l;
+      m2 += l * l;
+      w += 1.0;
+    }
+  }
+  m1 /= w;
+  m2 /= w;
+  return max(0.0, m2 - m1 * m1);
+}
+
+@compute @workgroup_size(${TEMPORAL_WORKGROUP}, ${TEMPORAL_WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let res = params.resolution;
+  if (gid.x >= res.x || gid.y >= res.y) { return; }
+  let i = gid.y * res.x + gid.x;
+
+  let cur = current[i];
+  let spp = cur.a;
+  let g0 = gbuffer[i * 3u];
+  let g1 = gbuffer[i * 3u + 1u];
+  let albedo = gbuffer[i * 3u + 2u].rgb;
+  // Seen through refracting glass: reprojection is only approximate there.
+  let refracted = gbuffer[i * 3u + 2u].w < 0.0;
+  let pos = g0.xyz;
+  let depth = g0.w;
+  let n = g1.xyz;
+  let mat = g1.w;
+  let sky = depth < 0.0;
+
+  var h0 = vec4f(0.0); // radiance, samples
+  var h1 = vec4f(0.0); // moments, frames
+  if (params.reset == 0u && sky) {
+    // Sky pixels accumulate too, so edges against the sky get anti-aliased.
+    // The sky is at infinity: reproject by direction, from sky pixels only.
+    var q = vec2i(gid.xy);
+    var ok = true;
+    if (params.cameraMoved != 0u) {
+      let d = -n; // sky G-buffer normal = -ray direction
+      let z = dot(d, params.prevForward);
+      ok = z > 1e-4;
+      let ndc = vec2f(
+        dot(d, params.prevRight) / (z * params.prevTanHalf * params.prevAspect),
+        dot(d, params.prevUp) / (z * params.prevTanHalf));
+      q = vec2i(floor(vec2f((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5) * vec2f(res)));
+      ok = ok && all(q >= vec2i(0)) && all(q < vec2i(res));
+    }
+    if (ok) {
+      let j = u32(q.y) * res.x + u32(q.x);
+      if (gbufferPrev[j * 3u].w < 0.0) {
+        h0 = historyPrev[j * 2u];
+        h1 = historyPrev[j * 2u + 1u];
+        if (params.cameraMoved != 0u || params.lightingChanged != 0u) {
+          h0.a = min(h0.a, params.maxHistory);
+          h1.z = min(h1.z, max(1.0, params.maxHistory / max(spp, 1.0)));
+        }
+      }
+    }
+  }
+  if (params.reset == 0u && !sky) {
+    if (params.cameraMoved == 0u) {
+      h0 = historyPrev[i * 2u];
+      h1 = historyPrev[i * 2u + 1u];
+      if (params.lightingChanged != 0u) {
+        h0.a = min(h0.a, params.maxHistory);
+        h1.z = min(h1.z, max(1.0, params.maxHistory / max(spp, 1.0)));
+      }
+    } else {
+      let d = pos - params.prevPos;
+      let z = dot(d, params.prevForward);
+      if (z > 1e-4) {
+        let ndc = vec2f(
+          dot(d, params.prevRight) / (z * params.prevTanHalf * params.prevAspect),
+          dot(d, params.prevUp) / (z * params.prevTanHalf));
+        let pp = vec2f((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5) * vec2f(res) - 0.5;
+        let base = vec2i(floor(pp));
+        let f = pp - vec2f(base);
+        let tol = planeTolerance(depth, refracted);
+        var wsum = 0.0;
+        for (var k = 0; k < 4; k++) {
+          let off = vec2i(k & 1, k >> 1);
+          let q = base + off;
+          if (any(q < vec2i(0)) || any(q >= vec2i(res))) { continue; }
+          let j = u32(q.y) * res.x + u32(q.x);
+          let pg0 = gbufferPrev[j * 3u];
+          let pg1 = gbufferPrev[j * 3u + 1u];
+          if (pg0.w < 0.0 || matGroup(pg1.w) != matGroup(mat)) { continue; }
+          // Through glass/mirrors the seen surface may differ: rely on clipping below.
+          if (mat < 4096.0 && (dot(pg1.xyz, n) < 0.9 || abs(dot(n, pg0.xyz - pos)) > tol)) { continue; }
+          let bw = select(1.0 - f.x, f.x, off.x == 1) * select(1.0 - f.y, f.y, off.y == 1);
+          h0 += historyPrev[j * 2u] * bw;
+          h1 += historyPrev[j * 2u + 1u] * bw;
+          wsum += bw;
+        }
+        if (wsum > 0.01) {
+          h0 /= wsum;
+          h1 /= wsum;
+          // Cap history while moving so lighting/reflections stay responsive;
+          // shorter through refracting glass, whose motion is only approximated.
+          let cap = params.maxHistory * select(1.0, 0.5, refracted);
+          let len = min(h0.a, cap);
+          h1.z = min(h1.z, max(1.0, cap / max(spp, 1.0)));
+          h0.a = len;
+        } else {
+          h0 = vec4f(0.0);
+          h1 = vec4f(0.0);
+        }
+      }
+    }
+  }
+
+  // While the camera or lighting moves, clip the history's colour to the
+  // range of this frame's neighbourhood (variance clipping, as in TAA): mean ±
+  // 1.5 std-dev in YCoCg of the same-material pixels in 3x3. Colour matters:
+  // a red reflection replaced by blue sky can have the same luminance.
+  // This stops bright history
+  // (an area light's edge, the sun disk, a highlight) from trailing behind,
+  // stops view-dependent shading from lagging, and stops a stale image from
+  // sticking to curved glass, whose reprojection is only approximate.
+  // A still image is unaffected, so it still converges to the exact result.
+  if (h0.a > 0.0 && (params.cameraMoved != 0u || params.lightingChanged != 0u)) {
+    // Neighbourhood statistics of this frame in YCoCg (luma + two chroma axes),
+    // over same-material pixels, or all 3x3 when too few match.
+    var m1c = vec3f(0.0);
+    var m2c = vec3f(0.0);
+    var cnt = 0.0;
+    for (var sweep = 0; sweep < 2; sweep++) {
+      if (sweep == 1) {
+        if (cnt >= 4.0) { break; }
+        m1c = vec3f(0.0);
+        m2c = vec3f(0.0);
+        cnt = 0.0;
+      }
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          let q = clamp(vec2i(gid.xy) + vec2i(dx, dy), vec2i(0), vec2i(res) - 1);
+          let j = u32(q.y) * res.x + u32(q.x);
+          if (sweep == 0 && matGroup(gbuffer[j * 3u + 1u].w) != matGroup(mat)) { continue; }
+          let c = toYCoCg(current[j].rgb);
+          m1c += c;
+          m2c += c * c;
+          cnt += 1.0;
+        }
+      }
+    }
+    m1c /= cnt;
+    let sigma = sqrt(max(m2c / cnt - m1c * m1c, vec3f(0.0)));
+    // Views via glass are noisy (one wavelength per sample with dispersion):
+    // a wider box there, or the clip would chase the noise.
+    let gamma = select(1.5, 2.5, refracted);
+    let h = toYCoCg(h0.rgb);
+    var cl = clamp(h, m1c - gamma * sigma, m1c + gamma * sigma);
+    if (refracted) {
+      // Behind dispersive glass single samples carry one wavelength, so their
+      // colour is noisy and skewed: clip luma only, keep the history's hue.
+      cl = vec3f(cl.x, h.y * (cl.x / max(h.x, 1e-6)), h.z * (cl.x / max(h.x, 1e-6)));
+    }
+    h0 = vec4f(max(fromYCoCg(cl), vec3f(0.0)), h0.a);
+    // History that had to be corrected is stale: shorten it in proportion, so
+    // pixels whose content changed catch up within a frame or two, while
+    // stable pixels keep their full history (and stay smooth).
+    let d = abs(cl - h);
+    var change = clamp(max(d.x, max(d.y, d.z)) / max(max(h.x, cl.x), 1e-4), 0.0, 1.0);
+    // Behind glass small corrections are mostly noise: only large ones
+    // (a genuinely different image) shorten the history. Otherwise those
+    // pixels never average and the refracted image "boils".
+    if (refracted) { change = clamp((change - 0.25) / 0.75, 0.0, 1.0); }
+    h0.a *= 1.0 - change;
+    h1.z = max(1.0, h1.z * (1.0 - change));
+  }
+
+  let samples = h0.a + spp;
+  let color = mix(h0.rgb, cur.rgb, spp / samples);
+  let frames = h1.z + 1.0;
+  let l = luminance(cur.rgb / albedo);
+  let m1 = mix(h1.x, l, 1.0 / frames);
+  let m2 = mix(h1.y, l * l, 1.0 / frames);
+  var variance: f32;
+  if (sky) {
+    variance = 0.0;
+  } else if (frames < 4.0) {
+    variance = spatialVariance(vec2i(gid.xy), pos, n, mat, depth, refracted);
+  } else {
+    variance = max(0.0, m2 - m1 * m1);
+  }
+
+  historyOut[i * 2u] = vec4f(color, samples);
+  historyOut[i * 2u + 1u] = vec4f(m1, m2, frames, 0.0);
+  filterOut[i] = vec4f(color / albedo, variance / frames);
+  outputColor[i] = vec4f(color, 1.0);
+}
+`;

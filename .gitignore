@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-examples/
+*.tsbuildinfo
+.DS_Store
+.vscode/
+.idea/
+.claude/settings.local.json

@@ -1,0 +1,139 @@
+# Helios architecture
+
+Helios is a general-purpose WebGPU renderer that aims for photorealism in real
+time on high-end GPUs (RTX 4070-class and up) and scales down through settings.
+Its end state is a **hybrid** pipeline: rasterisation for primary visibility,
+ray tracing for light transport, ray marching for participating media.
+
+## Layout
+
+```
+packages/helios/src/
+  core/        GPUContext (adapter/device), Engine (loop + facade)
+  scene/       Scene, Mesh, Geometry, Material, Camera, Environment, primitives
+  accel/       BVH builder (CPU, binned SAH)
+  render/      Renderer (frame orchestration), RenderSettings + presets
+    passes/    One class per GPU pass (PathTracePass, PresentPass, ...)
+  shaders/     WGSL as TS string modules (common, bvh, bsdf, pathtrace, present)
+  controls/    OrbitControls (mouse), FlyControls (keyboard)
+  math/        vec3 / mat4 helpers (tuples + Float32Array, no classes)
+examples/      One folder per example + shared UI; gallery at examples/index.html
+tests/         Node test runner (CPU-side: BVH, lights, math, versions)
+scripts/       serve.mjs (zero-dependency dev server), release.mjs (versioning)
+```
+
+The public API is whatever `packages/helios/src/index.ts` exports. Everything
+else is internal and may change in any release.
+
+## Frame today
+
+```
+Scene ──compile()──► world-space triangles + BVH + materials + light CDF ──► GPU storage buffers
+                                                                               │
+AtmospherePass (compute) ── transmittance + multi-scatter LUTs (on atmosphere change),
+        │                   sky-view LUT + sky irradiance (whenever the sun moves)
+PathTracePass  lightTrace (compute) ── photons from sun/emitters through glass, splat glass→diffuse hits
+               main (compute)       ── camera paths + G-buffer (pixel-centre primary hit) + splats
+        │
+TemporalPass (compute)  ── reproject history into the current view (G-buffer consistency tests),
+        │                  accumulate, estimate variance from luminance moments
+        │
+DenoisePass (compute ×N) ─ à-trous wavelet on albedo-demodulated radiance (strides 1,2,4,8,16)
+        │
+PresentPass (fullscreen) ─ exposure · tonemap · sRGB · bilinear upscale
+```
+
+Per-pixel buffers (`render/FrameBuffers.ts`): `current`, `gbuffer[2]` and
+`history[2]` (ping-pong current/previous for reprojection), `filter[2]`
+(à-trous ping-pong) and `output`.
+
+- **While anything moves**, history colour is clipped in YCoCg to the
+  current 3×3 neighbourhood (mean ± 1.5σ, same material group; luma only
+  behind dispersive glass), and history length is
+  shortened by how much the clip changed it. A still image skips this, so it
+  converges exactly.
+- **Static camera:** history is read 1:1, and the running average is exact, so
+  the result converges to the unbiased reference. The denoiser's luminance
+  tolerance scales with the *variance of the mean*, so it fades out as samples
+  accumulate.
+- **Moving camera:** history is reprojected and capped at
+  `temporalMaxHistory` samples. Disoccluded pixels restart and borrow a spatial
+  variance estimate, so the denoiser blurs them harder.
+- **Caustics** use light tracing (the t=1 strategy of bidirectional path
+  tracing). Camera paths drop the matching family (camera → diffuse primary →
+  glass+ → light), so the two strategies partition the paths and nothing is
+  double counted. Splats use fixed-point `atomic<u32>` with stochastic rounding,
+  because WGSL has no float atomics.
+- **Glass and mirrors** use primary surface replacement. Smooth specular
+  chains are followed in the G-buffer, so reprojection and edge-stopping act on
+  the surface seen through them, at its virtual (unfolded) position. Their
+  material id is `4096 × (first glass/mirror material + 1) + seen material`.
+  Curved mirrors place the image with the mirror equation, with the focal
+  length estimated from the triangle's vertex-normal curvature.
+  A negative filter scale flags chains that refract: there the reprojection
+  is approximate, so the plane tests are looser, history is shorter, and the
+  history luminance is clipped to the current neighbourhood while anything
+  moves.
+- **Anti-aliasing** comes from accumulation: every sample goes through a
+  random point of a tent filter (`antialiasing` radius) around the pixel. The
+  G-buffer stays at the pixel centre. Sky pixels accumulate too, reprojected
+  by direction.
+- **Dispersion** is lazily spectral: paths are RGB until their first dispersive
+  refraction, then they carry a single wavelength, drawn in proportion to its
+  luminance so that only the hue is noisy.
+- **Atmosphere:** escaped rays read a 256×128 world-space sky-view table whose
+  rows are packed towards the horizon. The sun disk is not in the table: it is
+  sampled explicitly, with its radiance attenuated on the CPU
+  (`Atmosphere.transmittance`). Sky irradiance is read back asynchronously
+  for auto exposure.
+- **Scene, material or setting changes** discard history. **Environment
+  changes** (a moving sun) keep history but cap it like camera motion does.
+  Denoiser setting changes only re-filter.
+
+- **Change detection.** The renderer hashes mesh transforms/visibility/material
+  assignment every frame. Geometry changes trigger a rebuild. Material edits
+  re-upload only the material buffer, unless the set of emissive materials
+  changes, in which case the light list is rebuilt. Camera and
+  environment changes reproject or cap history; quality changes restart accumulation. Users normally never call `invalidate`.
+- **GPU data layouts** are defined once in `shaders/common.wgsl.ts`, and each has
+  a single TypeScript writer (listed at the top of that file). Change both
+  together.
+- **Shaders as TS modules** (not `.wgsl` files) so that the engine runs with or
+  without a bundler and through Node's type stripping.
+
+## Target hybrid frame
+
+```
+ 1. Raster G-buffer      depth, normals, material IDs, motion vectors (render pipeline)
+ 2. Ray-traced lighting  GI, reflections, refraction, shadows from G-buffer (compute; reuses bvh.wgsl/bsdf.wgsl)
+ 3. Ray-marched volumes  clouds, atmosphere, fog (compute; froxel or half-res + upsample)
+ 4. Denoise / temporal   reprojection + SVGF/A-trous; ReSTIR DI/GI for many lights
+ 5. Composite + post     bloom, TAA/upscaling, auto exposure, tonemap
+ 6. Present
+```
+
+Design rules that keep that path open:
+
+1. **Passes are independent classes** with `init()`, `resize()` and
+   `encode(encoder, frame)`. The `Renderer` only wires passes and resources
+   together. A render graph will replace this hand wiring once there are more
+   than about four passes.
+2. **The ray tracing kernels are libraries** (`bvh.wgsl`, `bsdf.wgsl`) and not
+   tied to camera rays, so the G-buffer path can start rays from surfaces.
+3. **Settings are flat data** (`RenderSettings`) and presets are plain objects,
+   so a future adaptive-quality controller can change them each frame.
+4. **No global state.** Several `Renderer`s can share one `GPUContext`.
+
+## Scalability levers (fast to slow GPUs)
+
+| Lever                    | Where                                | Effect                               |
+| ------------------------ | ------------------------------------ | ------------------------------------ |
+| `resolutionScale`        | RenderSettings                       | Quadratic cost; upscaled in present  |
+| `samplesPerPixel`        | RenderSettings                       | Linear cost per frame                |
+| `maxBounces` / RR depth  | RenderSettings                       | Path length                          |
+| `maxSamples`             | RenderSettings                       | Stops work once converged            |
+| `maxPixelRatio`          | RenderSettings                       | Caps the HiDPI backing store         |
+| *(planned)* hybrid mode  | raster primary + 1-bounce RT         | Far cheaper than full path tracing   |
+| `denoiseIterations`      | RenderSettings                       | Clean image from few samples         |
+| `temporalMaxHistory`     | RenderSettings                       | Smoothness vs lag while moving       |
+| *(planned)* dynamic res  | controller targets a frame time      | Holds the frame rate on weak GPUs    |

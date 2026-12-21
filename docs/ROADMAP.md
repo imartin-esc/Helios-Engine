@@ -1,0 +1,37 @@
+# Roadmap
+
+Rough order, not a promise. Each milestone ships as a minor version, and its
+changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
+
+## 0.2: Real-time image quality
+- ~~Temporal reprojection, so accumulation survives camera motion~~ (done; per-object motion vectors come with animation support)
+- ~~Spatial denoiser (SVGF / edge-avoiding À-trous) driven by albedo and normal guides~~ (done)
+- Specular-aware reprojection for reflections, and separate diffuse/specular denoising
+- ~~Caustics via light tracing; spectral dispersion~~ (done). Next: caustics seen in mirrors/through glass (currently camera paths only), and photon guiding for area lights
+- Blue-noise / low-discrepancy sampling in place of the PCG white noise
+- GPU timestamp queries, plus a dynamic-resolution controller that targets a frame time
+
+## 0.3: Content pipeline
+- glTF 2.0 loader (meshes, PBR materials, transmission/IOR/emissive strength, cameras, lights)
+- Textures: base colour, metallic-roughness, normal and emissive maps (texture arrays or bindless-style atlases)
+- HDR environment maps with importance sampling
+- Two-level BVH (TLAS/BLAS) so moving objects only rebuild the top level; build in a Web Worker
+
+## 0.4: Hybrid renderer
+- Raster G-buffer pass for primary visibility
+- Ray-traced shadows, reflections and 1–2 bounce GI from the G-buffer
+- A "Hybrid" quality mode alongside the "Path traced" reference mode
+- TAA / temporal upscaling
+
+## 0.5: Ray-marched volumes
+- ~~Physically based atmosphere sky~~ (done early, with time of day and auto exposure). Next: aerial perspective (haze on distant geometry)
+- Volumetric clouds (raymarched, with temporal reprojection) that share lighting with the atmosphere
+- Height fog / local volumes with light shafts
+
+## Later
+- ReSTIR DI/GI for many lights
+- Analytic lights (point, spot, rect) alongside emissive meshes
+- Skinned/animated meshes with BVH refit
+- Clearcoat, sheen, anisotropy, subsurface (OpenPBR / glTF extensions)
+- Post stack: bloom, image-based auto exposure (today's meters the sun and sky), lens effects
+- Wider device support: fallbacks that avoid optional features, plus mobile presets

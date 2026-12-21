@@ -1,0 +1,91 @@
+/**
+ * Resolve pass: averages the accumulation buffer, applies exposure and
+ * tonemapping, encodes to sRGB and upscales (bilinear) to the canvas size.
+ */
+export const presentWGSL = /* wgsl */ `
+struct PresentUniforms {
+  renderRes: vec2u,
+  outputRes: vec2u,
+  exposure: f32,      // linear multiplier
+  tonemap: u32,       // 0 = none (clamp), 1 = ACES (Hill fit), 2 = Reinhard
+  frame: u32,
+  pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: PresentUniforms;
+@group(0) @binding(1) var<storage, read> accum: array<vec4f>;
+
+struct VSOut {
+  @builtin(position) pos: vec4f,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> VSOut {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: VSOut;
+  o.pos = vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+  return o;
+}
+
+fn fetch(p: vec2i) -> vec3f {
+  let res = vec2i(params.renderRes);
+  let c = clamp(p, vec2i(0), res - 1);
+  let v = accum[u32(c.y) * params.renderRes.x + u32(c.x)];
+  return v.rgb / max(v.a, 1.0);
+}
+
+// ACES filmic approximation (Stephen Hill), operates in linear sRGB.
+fn acesFitted(color: vec3f) -> vec3f {
+  let ACESInput = mat3x3f(
+    vec3f(0.59719, 0.07600, 0.02840),
+    vec3f(0.35458, 0.90834, 0.13383),
+    vec3f(0.04823, 0.01566, 0.83777));
+  let ACESOutput = mat3x3f(
+    vec3f(1.60475, -0.10208, -0.00327),
+    vec3f(-0.53108, 1.10813, -0.07276),
+    vec3f(-0.07367, -0.00605, 1.07602));
+  var v = ACESInput * color;
+  let a = v * (v + 0.0245786) - 0.000090537;
+  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+  v = a / b;
+  return clamp(ACESOutput * v, vec3f(0.0), vec3f(1.0));
+}
+
+fn linearToSrgb(c: vec3f) -> vec3f {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, c <= vec3f(0.0031308));
+}
+
+fn hash(p: vec2u) -> f32 {
+  var h = p.x * 1664525u + p.y * 1013904223u;
+  h = (h ^ (h >> 16u)) * 2246822519u;
+  h = h ^ (h >> 13u);
+  return f32(h & 0xffffu) / 65535.0;
+}
+
+@fragment
+fn fs(@builtin(position) fragPos: vec4f) -> @location(0) vec4f {
+  let uv = fragPos.xy / vec2f(params.outputRes);
+  let p = uv * vec2f(params.renderRes) - 0.5;
+  let base = vec2i(floor(p));
+  let f = fract(p);
+  let c00 = fetch(base);
+  let c10 = fetch(base + vec2i(1, 0));
+  let c01 = fetch(base + vec2i(0, 1));
+  let c11 = fetch(base + vec2i(1, 1));
+  var color = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+
+  color = max(color * params.exposure, vec3f(0.0));
+  switch (params.tonemap) {
+    case 1u: { color = acesFitted(color); }
+    case 2u: { color = color / (1.0 + color); }
+    default: { color = clamp(color, vec3f(0.0), vec3f(1.0)); }
+  }
+  color = linearToSrgb(color);
+  // Triangular-ish dither to hide 8-bit banding.
+  let n = hash(vec2u(fragPos.xy)) - hash(vec2u(fragPos.yx) + 7u);
+  color += n / 255.0;
+  return vec4f(color, 1.0);
+}
+`;

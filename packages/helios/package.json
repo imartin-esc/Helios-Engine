@@ -1,0 +1,25 @@
+{
+  "name": "helios-engine",
+  "version": "0.1.0",
+  "description": "WebGPU hybrid renderer: path tracing today, raster + ray traced + ray marched tomorrow.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "main": "./dist/helios.js",
+  "module": "./dist/helios.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/helios.js"
+    },
+    "./src/*": "./src/*"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "vite build && tsc -p tsconfig.build.json"
+  }
+}

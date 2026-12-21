@@ -1,0 +1,277 @@
+# Changelog
+
+All notable changes to Helios are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+While the version is `0.x`, minor releases may contain breaking API changes; these
+are always marked **BREAKING**.
+
+How to use this file:
+
+- Every user-visible change adds a line under **[Unreleased]**, in one of:
+  `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Performance`, `Security`.
+- `npm run release -- <patch|minor|major>` moves those lines under a new version
+  heading, bumps every version field and (with `--commit`) tags `vX.Y.Z`.
+
+## [Unreleased]
+
+### Added
+
+- **Temporal reprojection.** Moving the camera no longer throws away the
+  accumulated image. Each pixel's primary hit is projected into the previous
+  view, and history is resampled from neighbours whose G-buffer matches (same
+  material, normal and plane). Only newly revealed areas start fresh. With a
+  static camera, accumulation is still an exact running average, so converged
+  images are unchanged. Settings: `temporalReprojection`, `temporalMaxHistory`
+  (history cap, in samples, while moving).
+- **Spatial denoiser.** An SVGF-style edge-avoiding à-trous wavelet filter (up
+  to 5 iterations) that works on albedo-demodulated radiance. It is guided by
+  normals, plane distance, material and a per-pixel variance estimate taken from
+  temporal luminance moments (or spatially for new pixels). The filter fades out
+  on its own as samples accumulate, and it holds back on mirror-like metal and
+  smooth glass. Settings: `denoiseIterations` (0 = off), `denoiseStrength`.
+- The path tracer writes a primary-hit G-buffer (position, depth, normal,
+  material, albedo, filter scale) from an un-jittered pixel-centre ray.
+- Example panel: temporal reprojection toggle, plus sliders for denoiser
+  iterations, denoiser strength and history while moving.
+- **Dispersion.** `Material.dispersion` (20 / Abbe number, the
+  `KHR_materials_dispersion` model): the IOR depends on wavelength, so glass
+  splits white light into rainbow fringes and caustics. Paths stay RGB until
+  they first refract through dispersive glass, then pick a single wavelength
+  (CIE 1931 analytic fit, with weights normalised so that white averages to
+  white).
+- **Light-traced caustics.** Each frame, photons are shot from the sun and from
+  emissive triangles through glass, and every glass-then-diffuse hit is
+  splatted straight onto the image. Sun photons are aimed only at the bounding
+  spheres of transmissive meshes. Camera paths skip exactly the paths this
+  covers, so nothing is double counted, and the brightness matches brute-force
+  path tracing (verified to within 0.15% for both the sun and area lights).
+  Setting: `causticPhotons` (0 = off).
+- Example panel: an ⓘ button next to every control explains what it does
+  (click to expand, or hover for a tooltip). The examples can add their own
+  controls (`controls` option); both examples gain a glass dispersion slider,
+  the Cornell box an IOR slider and the Materials example a sun elevation slider.
+- **Physically based atmosphere** (`Atmosphere`, `Environment.atmosphere`):
+  Rayleigh and Mie scattering plus ozone absorption, after Hillaire 2020.
+  Transmittance and multiple-scattering lookup tables are built on the GPU
+  when the atmosphere changes. A sky-view table is rebuilt whenever the sun
+  moves and is read by every ray that escapes the scene. The sun dims,
+  turns orange and red near the horizon and fades out as it sets. Twilight
+  comes from the same model. Parameters: `turbidity` (haze), `altitude`,
+  `groundAlbedo`, plus every scattering coefficient. `Environment.nightSky`
+  adds a faint starlight floor.
+- **Time of day**: `sunPosition(hours, { latitude, dayOfYear, northAzimuth })`
+  and `Environment.setTimeOfDay()` place the sun on its real path through the
+  day.
+- **Auto exposure** (`Camera.autoExposure`): meters the sun and sky like an
+  incident-light meter and adapts smoothly. `Camera.exposure` becomes
+  compensation on top, and `RenderStats.autoExposureEV` reports the chosen
+  value. Brightening is capped at +4.5 EV, so nights stay dark.
+- `Renderer.environmentIlluminance(env)` returns the metered sun + sky light.
+- **Pause the sun**: the day-cycle examples have a *Sun* Pause/Resume button
+  and a **P** shortcut. Pausing keeps the chosen day length. While paused the
+  image converges, and *Time of day* still sets the sun by hand. *Day length*
+  now starts at 10 s (0 used to mean paused). The `dayCycle` option accepts
+  `paused: true` to start with the sun stopped.
+- **`FlyControls`**: keyboard fly camera. W/S move forward and back along the
+  view, A/D strafe, Q/E move down and up, the arrow keys turn and tilt, and
+  Shift moves 3× faster. It moves the orbit target along with the camera, so
+  it combines with `OrbitControls`. Keys are ignored while a form control has
+  focus. Call `update(dt)` every frame. All examples have it, and clicking
+  the view returns keyboard focus to it.
+- **Anti-aliasing setting** (`antialiasing`, in pixels, default 1). Samples
+  are spread over a tent filter instead of a 1-pixel box, so edges come out
+  smoother. 0 turns it off. There's a new *Anti-aliasing* slider in the
+  examples.
+- **Light sampling on rough glass.** Glass with roughness ≥ 0.08 now
+  evaluates its BSDF (Walter et al. 2007), so it samples the sun and lights
+  directly and is MIS weighted like opaque surfaces. Before, sunlight reached
+  rough glass only through paths that hit the sun by chance, which produced
+  bright coloured fireflies (very visible on Ultra, which had no firefly
+  clamp). Converged brightness is unchanged (checked to 0.1% at 19k spp).
+- **See-through reprojection for glass and mirrors** (primary surface
+  replacement). For smooth glass and mirrors (roughness ≤ 0.15) the G-buffer
+  follows the dominant refraction or reflection path to the first surface that
+  isn't smooth glass or a mirror, and stores it at its virtual position along
+  the unfolded camera ray. Temporal reprojection and the denoiser now track
+  what is seen *through* the glass instead of gluing it to the glass surface,
+  so moving the camera no longer makes glass look like painted paper. Flat
+  mirrors are exact. For curved glass, history is clipped to the current
+  frame's luminance range while anything moves (variance clipping).
+- New example **Sky & time of day**: a colonnade looking towards the sunset,
+  with a 5-minute day, haze and sun-size sliders.
+- Example panel: a `dayCycle` option adds *Time of day* and *Day length*
+  sliders and an *Auto exposure* toggle. The Materials example now runs a
+  5-minute day instead of using a fixed sun elevation slider.
+
+### Changed
+
+- The frame is now *path trace → temporal → denoise → present*. Per-pixel
+  buffers live in a new internal `FrameBuffers` object, and accumulation moved
+  out of the path tracing shader.
+- `RenderStats.samples` now counts samples since the camera last moved or the
+  scene last changed. `frames` counts all traced frames.
+- `Renderer.readPixels()` returns the displayed (denoised) linear HDR image.
+- Quality presets set the new temporal, denoiser and caustic photon options;
+  all of them have the denoiser and caustics on.
+- The denoiser's edge-stopping now compares per-channel colour as well as
+  luminance, so hue boundaries such as dispersion fringes are preserved.
+- Materials example: the plinth is now light stone, so caustics are visible
+  (on the old near-black plinth they were physically dim).
+- `CompiledScene` gains `lightPower`, `casters` and `casterCount`.
+- `Environment.daylight()` now uses the physical atmosphere with a white sun
+  (`sunIntensity` 8, measured above the atmosphere). The old gradient look is
+  available as `Environment.gradient()`.
+- Environment changes, such as the sun moving, no longer restart
+  accumulation. History is kept and capped like it is during camera motion
+  (`temporalMaxHistory`), so animated lighting stays smooth.
+- Sun caustic photons start just in front of the glass objects instead of at
+  the edge of the scene's bounding sphere, with a shadow ray back towards the
+  sun. Scenes with large ground planes no longer waste most sun photons.
+- Dispersion samples wavelengths in proportion to their luminance (inverse-CDF
+  table) and walks a per-pixel golden-ratio sequence through the spectrum.
+  Dispersive glass now adds colour noise but almost no brightness noise
+  (luminance std-dev 1.06 → 0.10 per sample), and converges faster.
+- The denoiser compares luminance only for pixels seen through refracting
+  glass, so dispersion's colour noise is smoothed while the camera moves.
+  Colour fringes sharpen again as the image converges.
+- **Ultra preset** now uses firefly clamp 100 (was off), 5 denoiser
+  iterations and denoiser strength 4 (was 4 and 3), so it looks at least as
+  clean as High. For unbiased reference renders, set `fireflyClamp = 0`.
+- Rough-glass sampling weights use the exact height-correlated G2/G1 ratio
+  (was G1 of the outgoing direction), consistent with the evaluated BSDF.
+- `FrameUniforms.pad0` is now `filterRadius`.
+- All per-pixel frame buffers have `COPY_SRC` usage, so any stage can be read
+  back for debugging and tests.
+- `FrameUniforms` gains a row (`nightSky`, `skyModel`); the path tracer binds
+  the sky-view table at binding 9.
+
+### Fixed
+
+- **Streaks behind bright things while moving**, such as the Cornell box
+  light or the sun disk. Bright HDR history took over 100 frames to fade.
+  While the camera or lighting moves, every pixel's history luminance is now
+  clipped to the current 3×3 neighbourhood (TAA-style variance clipping;
+  this was previously only done behind glass). History that had to be
+  corrected is also shortened in proportion, so pixels whose content changed
+  catch up within a frame or two.
+- **Shading lagging behind on spheres while orbiting**: the same fix.
+  Reprojected history picked up from slightly wrong places (contact shadows,
+  neighbouring curvature) no longer persists for the full history length.
+- **Black flicker on the rims of mirror and glass spheres while moving.** The
+  surface seen in a reflection changes from frame to frame at a rim, and
+  each change reset the history to a raw 2-sample estimate. Seen-through
+  pixels now match history and denoiser neighbours by glass/mirror object,
+  and the clip falls back to the whole 3×3 neighbourhood when few
+  neighbours share the material.
+- **Comet tails behind objects reflected in curved mirrors while panning**,
+  such as a red sphere reflected in a chrome ball. Two causes, both fixed:
+  - Reprojection placed reflections at their full distance behind the
+    mirror, which is only right for flat mirrors. Curved mirrors now estimate
+    their curvature from the triangle's vertex normals and place the image
+    with the mirror equation. A convex mirror's image sits just behind its
+    surface, which is why it moves almost with the sphere.
+  - History clipping compared only luminance, so a red reflection replaced
+    by blue-grey sky of similar brightness was kept. Clipping now works in
+    YCoCg (luma + chroma). Pixels seen through dispersive glass still clip
+    luma only, because single-wavelength samples would bias the hue.
+- **The refracted image in glass flickered and crawled while moving.** No
+  simple motion is right for a view through a glass ball, because it flips
+  the image. The "virtual position" behind the glass jumped around from pixel
+  to pixel. Glass seen directly now reprojects and denoises using the glass
+  surface itself, while its material id still names the surface seen. The
+  colour clip (which did not exist when this produced the old "paper" look)
+  replaces whatever the view has changed to. Mid-motion error against a
+  converged reference is the lowest of all versions tried, and column edges
+  in the refracted image stay put from frame to frame.
+- **Glass balls reflected in a mirror turned into flat, milky discs while
+  moving.** Pixels that go mirror, then glass, were tagged with the mirror as
+  their object. The denoiser then blended them with the whole mirror
+  reflection, sky included. They are now described by the glass ball as the
+  camera sees it in the mirror (its mirrored position and normal, grouped by
+  that glass object), the same way directly seen glass is. Error against a
+  converged reference on those reflections halved.
+- **A faint star/X pattern in the middle of mirror spheres while moving.** The
+  curved-mirror image distance faded towards grazing rims linearly in
+  distance, so reflected sky jumped from the focal point to "far" within a
+  few pixels of the centre. The blend is now in 1/distance, which on-screen
+  motion is proportional to.
+- **Glass and its reflections flickered while the camera moved.**
+  - Behind glass, each sample carries a single wavelength, so neighbourhoods
+    are very noisy. The history clip kept nudging the history, and each nudge
+    shortened it, so the refracted image never averaged and "boiled". Views
+    via glass now use a wider clip box (2.5σ instead of 1.5σ), and only large
+    corrections shorten their history.
+  - The curved-mirror image placement is paraxial, so it fades to flat-mirror
+    placement at grazing angles, where it was making mirror rims flicker.
+  - The denoiser's plane test is relaxed for anything seen in a mirror or
+    through glass, because those virtual positions are not exactly planar.
+  - Anything seen via glass (refracted, or reflected off its surface) is
+    denoised by glass object.
+  - Measured as frame-to-frame second differences while panning: flicker
+    fell 12% on the glass ball and 15% on the chrome ball, and the
+    mirror-reflection comet tail stays fixed.
+- **Reflections smeared and lost detail while the camera moved** (a
+  regression in this release). The denoiser had been allowed to blend all
+  pixels on the same mirror or glass object, which blurred across the edges
+  of reflected objects. The denoiser again needs an exact match of the
+  surface seen; only the temporal history matches by object.
+- Reflections and refractions that interpolated shading normals bent to the
+  wrong side of the actual triangle at grazing angles are now mirrored back
+  across it, instead of getting trapped inside the mesh.
+- Edges against the sky were jagged and speckled. Sky pixels never
+  accumulated history, so a sky pixel whose samples partly hit an object
+  flickered between the two instead of averaging. Sky pixels now accumulate,
+  reprojected by direction while the camera moves.
+- Vertical orbit direction in `OrbitControls` was inverted.
+- Caustics from small lights (such as the sun) were very dim: camera paths
+  rarely find them, and the firefly clamp cut back the few they did find.
+  Light-traced caustics fix this.
+
+## [0.1.0] - 2026-12-20
+
+First public foundation: a progressive WebGPU path tracer with the module
+layout the hybrid pipeline will grow into.
+
+### Added
+
+- **Core**: `Engine` facade (render loop, per-frame callbacks, fps stats) and
+  `GPUContext` (adapter/device setup, requests the adapter's max buffer limits,
+  optional `timestamp-query`, clear `WebGPUUnsupportedError` messages).
+- **Scene**: `Scene`, `Mesh` (position/rotation/scale), `Geometry` (indexed
+  triangles with generated smooth normals), `createBox` / `createPlane` /
+  `createSphere`, and a thin-lens `Camera` (FOV, aperture, focus distance, exposure).
+- **Materials**: glTF-style metallic/roughness PBR with transmission, IOR and
+  emission (`Material`).
+- **Lighting**: emissive triangles as area lights (power-proportional sampling),
+  a procedural sky gradient and an importance-sampled sun disk with an adjustable
+  angular radius (`Environment.daylight()` / `Environment.black()`).
+- **Acceleration**: CPU binned-SAH BVH (16 bins), flattened for GPU traversal with
+  nearest-child-first ordering.
+- **Path tracer** (WGSL compute): GGX microfacet specular with visible-normal
+  sampling, Lambert diffuse, rough dielectric refraction with exact Fresnel,
+  next-event estimation with multiple importance sampling (power heuristic),
+  Russian roulette, thin-lens depth of field, optional firefly clamp.
+- **Progressive accumulation** that restarts automatically when the camera,
+  environment, materials, geometry or quality settings change, and stops at a
+  configurable sample cap to save power once converged.
+- **Present pass**: bilinear upscaling from the internal resolution, exposure,
+  ACES (Hill fit) / Reinhard / clamp tonemapping, sRGB encoding and dithering.
+- **Quality presets** `low` / `medium` / `high` / `ultra` covering resolution
+  scale, samples per frame, bounce count, Russian roulette depth, sample cap,
+  firefly clamp and device-pixel-ratio cap. Every setting can also be changed
+  on its own at runtime.
+- `Renderer.readPixels()` to read back the linear HDR image (for tests,
+  screenshots and baking).
+- `OrbitControls` (orbit, pan, dolly; pointer and wheel).
+- **Examples**: gallery page, *Cornell box*, *Materials* (roughness sweep for
+  plastic, metal and glass), shared settings/stats panel.
+- **Tooling**: npm workspaces, Vite dev server and library build, strict
+  TypeScript (`erasableSyntaxOnly`), a zero-dependency dev server
+  (`scripts/serve.mjs`), Node test runner tests for the BVH, lights and math,
+  and `scripts/release.mjs` for versioning.
+- **Docs**: README, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, this changelog.
+
+[Unreleased]: https://github.com/imartin-esc/Helios-Engine/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/imartin-esc/Helios-Engine/releases/tag/v0.1.0

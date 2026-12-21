@@ -1,0 +1,126 @@
+export type Tonemap = 'none' | 'aces' | 'reinhard';
+export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
+
+export interface RenderSettings {
+  /** Internal render resolution relative to the canvas (0.25 – 2). Biggest single performance lever. */
+  resolutionScale: number;
+  /** Path samples per pixel traced each frame. */
+  samplesPerPixel: number;
+  /** Maximum path length (number of surface interactions). */
+  maxBounces: number;
+  /** Bounce index after which Russian roulette may terminate paths. */
+  russianRouletteDepth: number;
+  /** Stop accumulating after this many samples per pixel (0 = never stop). Saves power once converged. */
+  maxSamples: number;
+  /** Clamp per-sample radiance to suppress fireflies (0 = off). Slightly biased, much faster convergence. */
+  fireflyClamp: number;
+  tonemap: Tonemap;
+  /**
+   * Anti-aliasing filter radius in pixels (tent filter). Samples are spread over
+   * this footprint and averaged over frames. 0 = off (jagged edges), 0.5 ≈ the
+   * classic box filter, 1 = smooth (default), larger = softer.
+   */
+  antialiasing: number;
+  /**
+   * Reproject accumulated history when the camera moves instead of restarting
+   * from black. Disoccluded areas still start fresh.
+   */
+  temporalReprojection: boolean;
+  /** Max history (in samples) carried while the camera moves. Higher = smoother but more lag on lighting changes. */
+  temporalMaxHistory: number;
+  /** À-trous denoiser iterations, 0–5 (0 = off). Each doubles the filter footprint. */
+  denoiseIterations: number;
+  /** Denoiser luminance tolerance in standard deviations. Higher = smoother, may blur detail. */
+  denoiseStrength: number;
+  /**
+   * Photons traced from the lights per frame for caustics (light focused through
+   * glass onto diffuse surfaces). 0 = off: caustics then come only from camera
+   * paths, which is very noisy for small lights such as the sun.
+   */
+  causticPhotons: number;
+  /** Cap on device pixel ratio when sizing the canvas backing store. */
+  maxPixelRatio: number;
+}
+
+export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
+  low: {
+    resolutionScale: 0.5,
+    samplesPerPixel: 1,
+    maxBounces: 3,
+    russianRouletteDepth: 2,
+    maxSamples: 256,
+    fireflyClamp: 10,
+    tonemap: 'aces',
+    antialiasing: 1,
+    temporalReprojection: true,
+    temporalMaxHistory: 24,
+    denoiseIterations: 5,
+    denoiseStrength: 5,
+    causticPhotons: 65536,
+    maxPixelRatio: 1,
+  },
+  medium: {
+    resolutionScale: 0.75,
+    samplesPerPixel: 1,
+    maxBounces: 4,
+    russianRouletteDepth: 3,
+    maxSamples: 1024,
+    fireflyClamp: 20,
+    tonemap: 'aces',
+    antialiasing: 1,
+    temporalReprojection: true,
+    temporalMaxHistory: 32,
+    denoiseIterations: 5,
+    denoiseStrength: 4,
+    causticPhotons: 131072,
+    maxPixelRatio: 1,
+  },
+  high: {
+    resolutionScale: 1,
+    samplesPerPixel: 2,
+    maxBounces: 6,
+    russianRouletteDepth: 3,
+    maxSamples: 4096,
+    fireflyClamp: 50,
+    tonemap: 'aces',
+    antialiasing: 1,
+    temporalReprojection: true,
+    temporalMaxHistory: 48,
+    denoiseIterations: 5,
+    denoiseStrength: 4,
+    causticPhotons: 262144,
+    maxPixelRatio: 1.5,
+  },
+  ultra: {
+    resolutionScale: 1,
+    samplesPerPixel: 4,
+    maxBounces: 10,
+    russianRouletteDepth: 4,
+    maxSamples: 0,
+    // Not 0: an unclamped path tracer needs far more samples than real time allows.
+    // Set fireflyClamp = 0 yourself for unbiased reference renders.
+    fireflyClamp: 100,
+    tonemap: 'aces',
+    antialiasing: 1,
+    temporalReprojection: true,
+    temporalMaxHistory: 64,
+    denoiseIterations: 5,
+    denoiseStrength: 4,
+    causticPhotons: 1048576,
+    maxPixelRatio: 2,
+  },
+};
+
+export function presetSettings(preset: QualityPreset): RenderSettings {
+  return { ...QUALITY_PRESETS[preset] };
+}
+
+/** Settings that only affect filtering of the accumulated image. */
+export function postSignature(s: RenderSettings): string {
+  return [s.denoiseIterations, s.denoiseStrength].join(',');
+}
+
+/** Settings that change the converged image (and therefore restart accumulation). */
+export function settingsSignature(s: RenderSettings): string {
+  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing].join(',');
+}

@@ -1,0 +1,738 @@
+import { commonWGSL } from './common.wgsl.ts';
+import { bvhWGSL } from './bvh.wgsl.ts';
+import { bsdfWGSL } from './bsdf.wgsl.ts';
+import { spectralWGSL } from './spectral.wgsl.ts';
+import { skyLookupWGSL } from './atmosphere.wgsl.ts';
+
+export const PATHTRACE_WORKGROUP = 8;
+export const LIGHTTRACE_WORKGROUP = 64;
+/** Fixed-point scale of the caustic splat buffer (atomic u32, stochastic rounding). */
+export const CAUSTIC_SCALE = 4096;
+
+/**
+ * Unidirectional path tracer with next-event estimation (emissive triangles +
+ * sun disk) and multiple importance sampling.
+ *
+ * Outputs per frame (accumulation happens in the temporal pass):
+ *   current[pixel]           = (mean radiance of this frame's samples, spp)
+ *   gbuffer[pixel * 3 + 0]   = (world position, view depth; depth < 0 = sky)
+ *   gbuffer[pixel * 3 + 1]   = (shading normal facing the camera, material index; -1 = sky)
+ *   gbuffer[pixel * 3 + 2]   = (demodulation albedo, denoise filter scale 0..1; negative = seen
+ *                               through refracting glass, see writeGBuffer)
+ * Behind smooth glass and mirrors the G-buffer describes the surface seen
+ * through them (primary surface replacement), not the glass itself.
+ * The G-buffer comes from an un-jittered ray through the pixel centre so that
+ * reprojection and edge-stopping are stable from frame to frame.
+ *
+ * Caustics (light -> glass... -> diffuse surface seen by the camera) are nearly
+ * impossible to find from the camera when lights are small, as with the sun.
+ * The 'lightTrace' entry point traces photons from the lights instead and
+ * splats every glass-then-diffuse hit straight onto the image (the t=1
+ * strategy of bidirectional path tracing). The camera paths drop exactly that
+ * path family (camera -> diffuse primary hit -> glass+ -> light) so that
+ * nothing is counted twice.
+ */
+export const pathtraceWGSL = /* wgsl */ `
+${commonWGSL}
+
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
+@group(0) @binding(2) var<storage, read> bvh: array<BVHNode>;
+@group(0) @binding(3) var<storage, read> materials: array<Material>;
+@group(0) @binding(4) var<storage, read> lights: array<Light>;
+@group(0) @binding(5) var<storage, read_write> current: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> gbuffer: array<vec4f>;
+// casters[0] = (scene centre, scene radius); casters[1..] = (centre, radius) of transmissive meshes
+@group(0) @binding(7) var<storage, read> casters: array<vec4f>;
+// Light-traced caustics for this frame: 3 x fixed-point u32 per pixel.
+@group(0) @binding(8) var<storage, read_write> caustic: array<atomic<u32>>;
+// Physically based sky radiance per direction (shaders/atmosphere.wgsl.ts).
+@group(0) @binding(9) var<storage, read> skyView: array<vec4f>;
+
+const CAUSTIC_SCALE: f32 = ${CAUSTIC_SCALE}.0;
+
+${bvhWGSL}
+${bsdfWGSL}
+${spectralWGSL}
+${skyLookupWGSL}
+
+struct Surface {
+  p: vec3f,
+  ng: vec3f,        // geometric normal, facing the incoming ray
+  ns: vec3f,        // shading normal, facing the incoming ray
+  frontFace: bool,  // ray hit the side the normals point to
+  mat: u32,
+  lightPdfArea: f32,
+}
+
+fn surfaceAt(hit: Hit, rd: vec3f) -> Surface {
+  let tri = triangles[hit.tri];
+  let e1 = tri.v1.xyz - tri.v0.xyz;
+  let e2 = tri.v2.xyz - tri.v0.xyz;
+  let w = 1.0 - hit.u - hit.v;
+  var ns = normalize(tri.n0.xyz * w + tri.n1.xyz * hit.u + tri.n2.xyz * hit.v);
+  var ng = normalize(cross(e1, e2));
+  // Orient the geometric normal with the authored vertex normals so that
+  // triangle winding order does not matter.
+  if (dot(ng, ns) < 0.0) { ng = -ng; }
+  var s: Surface;
+  s.p = tri.v0.xyz + e1 * hit.u + e2 * hit.v;
+  s.frontFace = dot(rd, ng) < 0.0;
+  if (!s.frontFace) {
+    ng = -ng;
+    ns = -ns;
+  }
+  // Avoid shading normals that point away from the viewer.
+  if (dot(ns, -rd) <= 0.0) { ns = ng; }
+  s.ng = ng;
+  s.ns = ns;
+  s.mat = u32(tri.v0.w);
+  s.lightPdfArea = tri.n0.w;
+  return s;
+}
+
+fn skyRadiance(d: vec3f) -> vec3f {
+  if (frame.skyModel == 1u) {
+    return sampleSkyView(d) + frame.nightSky;
+  }
+  var c: vec3f;
+  if (d.y >= 0.0) {
+    c = mix(frame.skyHorizon, frame.skyZenith, sqrt(d.y));
+  } else {
+    c = mix(frame.skyHorizon, frame.groundColor, pow(min(1.0, -d.y * 4.0), 0.5));
+  }
+  return c * frame.envIntensity;
+}
+
+fn sunEnabled() -> bool {
+  return frame.sunCosAngle < 1.0 && maxComponent(frame.sunRadiance) > 0.0;
+}
+
+fn sunPdf() -> f32 {
+  return 1.0 / (TWO_PI * (1.0 - frame.sunCosAngle));
+}
+
+/** Pick an emissive triangle proportionally to power (binary search on the CDF). */
+fn pickLight(u: f32) -> u32 {
+  var lo = 0u;
+  var hi = frame.numLights - 1u;
+  while (lo < hi) {
+    let mid = (lo + hi) / 2u;
+    if (lights[mid].cdf < u) { lo = mid + 1u; } else { hi = mid; }
+  }
+  return lo;
+}
+
+/** BSDF of the lobe chosen at this vertex: opaque (diffuse + specular) or rough dielectric. */
+fn evalLobe(mat: Material, V: vec3f, L: vec3f, dielectric: bool, entering: bool, ior: f32) -> BsdfEval {
+  if (dielectric) { return evalDielectric(mat, V, L, entering, ior); }
+  return evalOpaque(mat, V, L);
+}
+
+/**
+ * Next-event estimation towards emissive geometry and the sun, MIS-weighted.
+ * For a rough dielectric lobe the light may also be behind the surface
+ * (transmission); the shadow ray then starts on that side.
+ */
+fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectric: bool, ior: f32) -> vec3f {
+  var L = vec3f(0.0);
+
+  if (frame.numLights > 0u) {
+    let li = pickLight(rand());
+    let light = lights[li];
+    let tri = triangles[light.tri];
+    let uv = rand2();
+    let su = sqrt(uv.x);
+    let b0 = 1.0 - su;
+    let b1 = uv.y * su;
+    let e1 = tri.v1.xyz - tri.v0.xyz;
+    let e2 = tri.v2.xyz - tri.v0.xyz;
+    let lp = tri.v0.xyz + e1 * b1 + e2 * (su - b1);
+    var ln = normalize(cross(e1, e2));
+    let lns = tri.n0.xyz * b0 + tri.n1.xyz * b1 + tri.n2.xyz * (su - b1);
+    if (dot(ln, lns) < 0.0) { ln = -ln; }
+    let front = dot(lp - s.p, s.ng) > 0.0;
+    let origin = offsetRay(s.p, select(-s.ng, s.ng, front));
+    let toLight = lp - origin;
+    let dist2 = dot(toLight, toLight);
+    let dist = sqrt(dist2);
+    let wi = toLight / dist;
+    let cosL = dot(-wi, ln);
+    let Lloc = toLocal * wi;
+    // Geometric and shading side must agree; opaque lobes only see the front.
+    if (cosL > 1e-6 && (front || dielectric) && (Lloc.z > 0.0) == front) {
+      let e = evalLobe(mat, V, Lloc, dielectric, s.frontFace, ior);
+      if (e.pdf > 0.0) {
+        let pdfLight = light.pmf * dist2 / (light.area * cosL);
+        if (!traceOccluded(origin, wi, dist * (1.0 - 1e-4))) {
+          let Le = materials[u32(tri.v0.w)].emission.rgb;
+          let w = powerHeuristic(pdfLight, e.pdf);
+          L += Le * e.f * (abs(Lloc.z) * w / pdfLight);
+        }
+      }
+    }
+  }
+
+  if (sunEnabled()) {
+    let frameSun = basisFromNormal(frame.sunDir);
+    let wi = frameSun * sampleCone(rand2(), frame.sunCosAngle);
+    let Lloc = toLocal * wi;
+    let front = dot(wi, s.ng) > 0.0;
+    if ((front || dielectric) && (Lloc.z > 0.0) == front && Lloc.z != 0.0) {
+      let e = evalLobe(mat, V, Lloc, dielectric, s.frontFace, ior);
+      let origin = offsetRay(s.p, select(-s.ng, s.ng, front));
+      if (e.pdf > 0.0 && !traceOccluded(origin, wi, FAR)) {
+        let pdfSun = sunPdf();
+        let w = powerHeuristic(pdfSun, e.pdf);
+        L += frame.sunRadiance * e.f * (abs(Lloc.z) * w / pdfSun);
+      }
+    }
+  }
+  return L;
+}
+
+/**
+ * Random number for this camera sample's wavelength (used only if the path
+ * meets dispersive glass). A per-pixel golden-ratio (R1) sequence over frames
+ * and samples, so each pixel sweeps the spectrum evenly and dispersion's colour
+ * noise averages out much faster than with independent random wavelengths.
+ */
+var<private> wavelengthU: f32;
+
+fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
+  var ro = roIn;
+  var rd = rdIn;
+  var radiance = vec3f(0.0);
+  var throughput = vec3f(1.0);
+  var lastPdf = 1.0;
+  var lastDelta = true; // camera rays count emission fully
+  var lambda = 0.0;     // 0 = not yet spectral
+  // Primary vertex was diffuse/glossy and every vertex since was glass: the
+  // light tracer covers these paths once at least one glass vertex follows.
+  var causticPath = false;
+  var lastGlass = false;
+  let lightTraced = frame.photonCount > 0u;
+
+  for (var bounce = 0u; bounce < frame.maxBounces; bounce++) {
+    let hit = traceClosest(ro, rd, FAR);
+
+    if (hit.tri == NO_HIT) {
+      var env = skyRadiance(rd);
+      let skipSun = lightTraced && causticPath && lastGlass;
+      if (sunEnabled() && !skipSun && dot(rd, frame.sunDir) >= frame.sunCosAngle) {
+        let w = select(powerHeuristic(lastPdf, sunPdf()), 1.0, lastDelta);
+        env += frame.sunRadiance * w;
+      }
+      radiance += throughput * env;
+      break;
+    }
+
+    let s = surfaceAt(hit, rd);
+    let mat = materials[s.mat];
+
+    // Emission (one-sided).
+    if (s.frontFace && maxComponent(mat.emission.rgb) > 0.0 && !(lightTraced && causticPath && lastGlass)) {
+      var w = 1.0;
+      if (!lastDelta && s.lightPdfArea > 0.0) {
+        let cosL = max(dot(-rd, s.ng), 1e-6);
+        let pdfLight = s.lightPdfArea * hit.t * hit.t / cosL;
+        w = powerHeuristic(lastPdf, pdfLight);
+      }
+      radiance += throughput * mat.emission.rgb * w;
+    }
+
+    let basis = basisFromNormal(s.ns);
+    let toLocal = transpose(basis);
+    let V = toLocal * (-rd);
+
+    let transmissionProb = mat.params.z * (1.0 - mat.params.x);
+    var bs: BsdfSample;
+    if (transmissionProb > 0.0 && rand() < transmissionProb) {
+      var ior = mat.params.w;
+      if (mat.emission.w > 0.0) {
+        if (lambda == 0.0) {
+          let spec = sampleSpectrum(wavelengthU);
+          lambda = spec.w;
+          throughput *= spec.xyz;
+        }
+        ior = dispersedIor(ior, mat.emission.w, lambda);
+      }
+      if (bounce == 0u) { causticPath = false; }
+      // Rough glass samples lights directly, except where the light tracer
+      // already covers the path (diffuse primary hit, then only glass).
+      if (!dielectricIsDelta(mat) && !(lightTraced && causticPath)) {
+        radiance += throughput * sampleDirect(s, mat, V, toLocal, true, ior);
+      }
+      bs = sampleDielectric(mat, V, s.frontFace, ior);
+      lastGlass = bounce > 0u;
+    } else {
+      radiance += throughput * sampleDirect(s, mat, V, toLocal, false, 0.0);
+      bs = sampleOpaque(mat, V);
+      causticPath = bounce == 0u;
+      lastGlass = false;
+    }
+    if (!bs.ok) { break; }
+
+    throughput *= bs.weight;
+    lastPdf = bs.pdf;
+    lastDelta = bs.delta;
+    rd = fixTerminator(normalize(basis * bs.dir), s.ng, bs.dir.z < 0.0);
+    // Offset to the side of the surface the new ray travels into.
+    ro = offsetRay(s.p, select(-s.ng, s.ng, dot(rd, s.ng) > 0.0));
+
+    // Russian roulette.
+    if (bounce + 1u >= frame.rrDepth) {
+      let q = clamp(maxComponent(throughput), 0.05, 0.95);
+      if (rand() > q) { break; }
+      throughput /= q;
+    }
+  }
+  return radiance;
+}
+
+/** Smooth enough that the surface shows a sharp image of what lies behind or in front of it. */
+const PSR_MAX_ROUGHNESS: f32 = 0.15;
+const PSR_MAX_DEPTH: u32 = 6u;
+/** Material ids of see-through pixels: PSR_ID_BASE * (first mirror/glass material + 1) + seen material. */
+const PSR_ID_BASE: f32 = 4096.0;
+const PSR_SKY: f32 = 4095.0;
+
+/**
+ * Focal length of a convex mirror at a hit, from how fast the vertex normals
+ * turn across the triangle (curvature ≈ 1 / radius). 0 for flat or concave.
+ */
+fn mirrorFocalLength(tri: Triangle, frontFace: bool) -> f32 {
+  let e1 = tri.v1.xyz - tri.v0.xyz;
+  let e2 = tri.v2.xyz - tri.v0.xyz;
+  let k1 = dot(tri.n1.xyz - tri.n0.xyz, e1) / max(dot(e1, e1), 1e-12);
+  let k2 = dot(tri.n2.xyz - tri.n0.xyz, e2) / max(dot(e2, e2), 1e-12);
+  // Positive when the normals spread apart: convex seen from the front.
+  let k = 0.5 * (k1 + k2) * select(-1.0, 1.0, frontFace);
+  return select(0.0, 0.5 / k, k > 1e-3);
+}
+
+/**
+ * Distance from the mirror to the virtual image of something 'objectDist'
+ * beyond it (mirror equation). A flat mirror (f = 0) gives the object
+ * distance; a convex one pulls the image in towards its focal point.
+ */
+fn mirrorImageDistance(objectDist: f32, f: f32) -> f32 {
+  if (f <= 0.0) { return objectDist; }
+  return objectDist * f / (objectDist + f);
+}
+
+/**
+ * Image distance behind a mirror, for reprojection. The mirror equation is
+ * paraxial, so it is trusted fully where the view meets the mirror head-on and
+ * faded out towards grazing rims (cosI → 0), where it is not. The blend is in
+ * 1 / distance (on-screen motion is proportional to it), which keeps it smooth:
+ * blending distances linearly let reflected sky jump from the focal point to
+ * "far" within a few pixels and left a star-shaped pattern in the middle of
+ * mirror spheres while moving. objectDist may be infinite (sky).
+ */
+fn mirrorReprojectDistance(objectDist: f32, f: f32, cosI: f32) -> f32 {
+  if (f <= 0.0) { return objectDist; }
+  let w = clamp(cosI, 0.0, 1.0);
+  let invFlat = 1.0 / max(objectDist, 1e-6);
+  let invCurved = 1.0 / f + invFlat; // = 1 / mirrorImageDistance
+  return 1.0 / max(mix(invFlat, invCurved, w), 1e-6);
+}
+
+/** Householder reflection matrix for a mirror with unit normal m. */
+fn mirrorMatrix(m: vec3f) -> mat3x3f {
+  return mat3x3f(
+    vec3f(1.0, 0.0, 0.0) - 2.0 * m.x * m,
+    vec3f(0.0, 1.0, 0.0) - 2.0 * m.y * m,
+    vec3f(0.0, 0.0, 1.0) - 2.0 * m.z * m);
+}
+
+/**
+ * Primary-surface G-buffer. For smooth glass and mirrors it follows the
+ * dominant specular path (refraction, or reflection under total internal
+ * reflection / strong Fresnel, or the mirror reflection) to the first surface
+ * that is not a smooth glass or mirror ("primary surface replacement"). The
+ * G-buffer then describes what is *seen through* the glass, placed at its
+ * virtual position along the unfolded camera ray. That way temporal
+ * reprojection moves the refracted/reflected image as it really moves instead
+ * of gluing it to the glass, and the denoiser finds the edges of that image.
+ *
+ * Mirror chains are exact for flat mirrors (normals are mirrored too). Chains
+ * that refract are approximate; they are flagged with a negative filter scale
+ * so the temporal pass keeps their history short and tests it more loosely.
+ */
+/**
+ * Shading normals are interpolated, so at grazing angles a reflection (or
+ * refraction) computed from them can point to the wrong side of the actual
+ * triangle and get trapped inside the mesh, which shows up as black speckles
+ * on the rims of smooth spheres. Mirror such directions across the triangle's
+ * plane. 'ng' faces the incoming ray; 'transmit' says which side is wanted.
+ */
+fn fixTerminator(dir: vec3f, ng: vec3f, transmit: bool) -> vec3f {
+  let gd = dot(dir, ng);
+  let wrongSide = select(gd <= 0.0, gd >= 0.0, transmit);
+  if (!wrongSide) { return dir; }
+  let side = select(1.0, -1.0, transmit);
+  return normalize(dir - (gd - side * 1e-3) * ng - gd * ng);
+}
+
+fn writeGBuffer(pixel: u32, rd0: vec3f) {
+  let o = pixel * 3u;
+  var ro = frame.camPos;
+  var rd = rd0;
+  var dist = 0.0;
+  var tint = vec3f(1.0);
+  var unfold = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+  var firstMat = -1.0;
+  var refracted = false;
+  // Distance to the last mirror reflection and its focal length (0 = flat).
+  var mirrorDist = 0.0;
+  var mirrorFocal = 0.0;
+  var mirrorCos = 1.0;
+  // First glass hit, for views via glass (see the end of this function): its
+  // position as the camera sees it (mirrored by any mirror before it), its
+  // normal in the same mirrored frame, and its material.
+  var glassPos = vec3f(0.0);
+  var glassNormal = vec3f(0.0);
+  var glassDepth = 0.0;
+  var glassMat = 0.0;
+
+  for (var depth = 0u; depth <= PSR_MAX_DEPTH; depth++) {
+    let hit = traceClosest(ro, rd, FAR);
+    if (hit.tri == NO_HIT) {
+      if (firstMat < 0.0) {
+        gbuffer[o] = vec4f(frame.camPos + rd0 * 1e4, -1.0);
+        gbuffer[o + 1u] = vec4f(-rd0, -1.0);
+        gbuffer[o + 2u] = vec4f(1.0, 1.0, 1.0, 0.0);
+      } else {
+        // Sky seen through glass/mirror: far away, so it reprojects like the sky,
+        // but it still accumulates (the glass surface itself adds noisy reflections).
+        // In a convex mirror the sky's image sits at the focal point instead.
+        var far = dist + 1e4;
+        if (mirrorFocal > 0.0) { far = mirrorDist + min(mirrorReprojectDistance(1e30, mirrorFocal, mirrorCos), 1e4); }
+        gbuffer[o] = vec4f(frame.camPos + rd0 * far, far * dot(rd0, frame.camForward));
+        gbuffer[o + 1u] = vec4f(-rd0, PSR_ID_BASE * (firstMat + 1.0) + PSR_SKY);
+        if (refracted) {
+          gbuffer[o] = vec4f(glassPos, glassDepth);
+          gbuffer[o + 1u] = vec4f(glassNormal, PSR_ID_BASE * (glassMat + 1.0) + PSR_SKY);
+        }
+        gbuffer[o + 2u] = vec4f(max(tint, vec3f(0.02)), select(1.0, -1.0, refracted));
+      }
+      return;
+    }
+    let s = surfaceAt(hit, rd);
+    let mat = materials[s.mat];
+    let metallic = mat.params.x;
+    let roughness = mat.params.y;
+    let transmissive = mat.params.z * (1.0 - metallic) > 0.5;
+    let emissive = maxComponent(mat.emission.rgb) > 0.0;
+    // Glossy (rougher) metal is deliberately left out: tracking a blurry
+    // reflection by the exact surface it shows splits it into hard-edged
+    // patches. Its history is kept honest by variance clipping instead.
+    let mirrorLike = metallic > 0.9 && !transmissive && roughness <= PSR_MAX_ROUGHNESS;
+    let sharpGlass = transmissive && roughness <= PSR_MAX_ROUGHNESS;
+    dist += hit.t;
+
+    if (!emissive && depth < PSR_MAX_DEPTH && (sharpGlass || mirrorLike)) {
+      if (firstMat < 0.0) { firstMat = f32(s.mat); }
+      // Anything seen via glass (refracted, or reflected off its surface) only
+      // has an approximate virtual position: flag it like a refraction.
+      if (transmissive && !refracted) {
+        refracted = true;
+        // Where the glass appears: straight ahead, or its image in the mirror(s) before it.
+        let gd = select(dist, mirrorDist + mirrorReprojectDistance(dist - mirrorDist, mirrorFocal, mirrorCos), mirrorFocal > 0.0);
+        glassPos = frame.camPos + rd0 * gd;
+        glassNormal = normalize(unfold * s.ns);
+        glassDepth = gd * dot(rd0, frame.camForward);
+        glassMat = f32(s.mat);
+      }
+      var next: vec3f;
+      if (transmissive) {
+        let eta = select(mat.params.w, 1.0 / mat.params.w, s.frontFace);
+        let cosI = dot(-rd, s.ns);
+        let T = refract(rd, s.ns, eta);
+        if (dot(T, T) == 0.0 || fresnelDielectric(cosI, eta) > 0.5) {
+          next = reflect(rd, s.ns);
+          unfold = unfold * mirrorMatrix(s.ns);
+          mirrorDist = dist;
+          mirrorFocal = mirrorFocalLength(triangles[hit.tri], s.frontFace);
+          mirrorCos = cosI;
+        } else {
+          next = T;
+          refracted = true;
+          tint *= mat.baseColor.rgb;
+          mirrorFocal = 0.0; // a lens after the mirror: no simple image distance
+        }
+      } else {
+        next = reflect(rd, s.ns);
+        unfold = unfold * mirrorMatrix(s.ns);
+        tint *= mat.baseColor.rgb;
+        mirrorDist = dist;
+        mirrorFocal = mirrorFocalLength(triangles[hit.tri], s.frontFace);
+        mirrorCos = max(dot(-rd, s.ns), 0.0);
+      }
+      let fixed = fixTerminator(normalize(next), s.ng, dot(next, s.ns) < 0.0);
+      ro = offsetRay(s.p, select(-s.ng, s.ng, dot(fixed, s.ng) > 0.0));
+      rd = fixed;
+      continue;
+    }
+
+    var albedo = max(mat.baseColor.rgb, vec3f(0.02));
+    // How far the spatial denoiser may blur: full for diffuse/rough surfaces,
+    // little for mirror-like metal and glass (their detail is in the reflection).
+    var filterScale = mix(1.0, clamp(roughness * 2.5, 0.1, 1.0), metallic);
+    if (transmissive) {
+      albedo = vec3f(1.0);
+      filterScale = clamp(roughness * 2.0, 0.15, 1.0);
+    }
+    if (emissive) {
+      albedo = vec3f(1.0);
+      filterScale = 0.0;
+    }
+    if (firstMat < 0.0) {
+      gbuffer[o] = vec4f(s.p, hit.t * dot(rd, frame.camForward));
+      gbuffer[o + 1u] = vec4f(s.ns, f32(s.mat));
+      gbuffer[o + 2u] = vec4f(albedo, filterScale);
+    } else {
+      // Seen through glass/mirrors: virtual position and normal in the unfolded world.
+      // Curved mirrors form their image much closer (mirror equation).
+      let vdist = select(dist, mirrorDist + mirrorReprojectDistance(dist - mirrorDist, mirrorFocal, mirrorCos), mirrorFocal > 0.0);
+      gbuffer[o] = vec4f(frame.camPos + rd0 * vdist, vdist * dot(rd0, frame.camForward));
+      gbuffer[o + 1u] = vec4f(normalize(unfold * s.ns), PSR_ID_BASE * (firstMat + 1.0) + f32(s.mat));
+      if (refracted) {
+        // Views via glass, directly or in a mirror: no simple motion is right
+        // (a glass ball flips the image), so reproject and denoise with the
+        // glass surface as the camera sees it, and let the temporal colour clip
+        // replace whatever the view has changed to. The id groups by that glass
+        // object (not by a mirror in front of it, which would let the denoiser
+        // blend it with the whole mirror) and names the surface seen through it,
+        // which keeps image edges.
+        gbuffer[o] = vec4f(glassPos, glassDepth);
+        gbuffer[o + 1u] = vec4f(glassNormal, PSR_ID_BASE * (glassMat + 1.0) + f32(s.mat));
+      }
+      let fs = max(filterScale, 1e-3);
+      gbuffer[o + 2u] = vec4f(max(albedo * tint, vec3f(0.02)), select(fs, -fs, refracted));
+    }
+    return;
+  }
+}
+
+/** Sample of the tent filter on [-1, 1] (density 1 - |x|). */
+fn tentSample(u: f32) -> f32 {
+  let t = 2.0 * u;
+  return select(1.0 - sqrt(max(0.0, 2.0 - t)), sqrt(t) - 1.0, t < 1.0);
+}
+
+@compute @workgroup_size(${PATHTRACE_WORKGROUP}, ${PATHTRACE_WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.resolution;
+  if (gid.x >= res.x || gid.y >= res.y) { return; }
+  let pixel = gid.y * res.x + gid.x;
+  rngState = pcgHash(pixel ^ pcgHash(frame.frameIndex * 9781u + frame.seed * 6271u));
+
+  let aspect = f32(res.x) / f32(res.y);
+  let centre = (vec2f(gid.xy) + 0.5) / vec2f(res) * 2.0 - 1.0;
+  writeGBuffer(pixel, normalize(
+    frame.camForward
+    + frame.camRight * (centre.x * frame.tanHalfFov * aspect)
+    - frame.camUp * (centre.y * frame.tanHalfFov)));
+
+  var sum = vec3f(0.0);
+  let wavelengthSeed = pcgHash(pixel * 0x2c9277b5u + 17u);
+  for (var sIdx = 0u; sIdx < frame.spp; sIdx++) {
+    let n = frame.frameIndex * frame.spp + sIdx;
+    wavelengthU = f32((n * 0x9e3779b9u + wavelengthSeed) >> 8u) * (1.0 / 16777216.0);
+    // Anti-aliasing: each sample goes through a random point of a tent (triangle)
+    // filter centred on the pixel. Accumulation over frames then averages the
+    // edges; radius 0 traces through the pixel centre (aliased).
+    let jitter = 0.5 + vec2f(tentSample(rand()), tentSample(rand())) * frame.filterRadius;
+    let ndc = (vec2f(gid.xy) + jitter) / vec2f(res) * 2.0 - 1.0;
+    var rd = normalize(
+      frame.camForward
+      + frame.camRight * (ndc.x * frame.tanHalfFov * aspect)
+      - frame.camUp * (ndc.y * frame.tanHalfFov));
+    var ro = frame.camPos;
+    if (frame.aperture > 0.0) {
+      let focusPoint = ro + rd * (frame.focusDist / dot(rd, frame.camForward));
+      let lens = sampleConcentricDisk(rand2()) * frame.aperture;
+      ro = ro + frame.camRight * lens.x + frame.camUp * lens.y;
+      rd = normalize(focusPoint - ro);
+    }
+    var c = tracePath(ro, rd);
+    // Guard against NaN/Inf from degenerate geometry.
+    if (!(c.x == c.x && c.y == c.y && c.z == c.z) || maxComponent(c) > 1e20) { c = vec3f(0.0); }
+    if (frame.fireflyClamp > 0.0) {
+      let m = maxComponent(c);
+      if (m > frame.fireflyClamp) { c *= frame.fireflyClamp / m; }
+    }
+    sum += c;
+  }
+
+  var radiance = sum / f32(frame.spp);
+  if (frame.photonCount > 0u) {
+    let c = vec3f(
+      f32(atomicLoad(&caustic[pixel * 3u])),
+      f32(atomicLoad(&caustic[pixel * 3u + 1u])),
+      f32(atomicLoad(&caustic[pixel * 3u + 2u])));
+    radiance += c / CAUSTIC_SCALE;
+  }
+  current[pixel] = vec4f(radiance, f32(frame.spp));
+}
+
+// ------------------------------------------------------------- light tracing
+
+fn splat(pixel: u32, value: vec3f) {
+  let v = clamp(value, vec3f(0.0), vec3f(1e5)) * CAUSTIC_SCALE;
+  // Stochastic rounding keeps tiny contributions unbiased.
+  for (var k = 0u; k < 3u; k++) {
+    let q = u32(v[k] + rand());
+    if (q > 0u) { atomicAdd(&caustic[pixel * 3u + k], q); }
+  }
+}
+
+/** Connect a photon hitting a diffuse/glossy surface to the (pinhole) camera. */
+fn connectToCamera(s: Surface, mat: Material, toLight: vec3f, power: vec3f) {
+  let toCam = frame.camPos - s.p;
+  let d2 = dot(toCam, toCam);
+  let d = sqrt(d2);
+  let wc = toCam / d;
+  // Opaque surface: the camera must be on the side the photon arrived from.
+  if (dot(wc, s.ng) <= 0.0) { return; }
+  let dir = -wc;
+  let cosCam = dot(dir, frame.camForward);
+  if (cosCam <= 1e-4) { return; }
+  let res = frame.resolution;
+  let aspect = f32(res.x) / f32(res.y);
+  let ndc = vec2f(
+    dot(dir, frame.camRight) / (cosCam * frame.tanHalfFov * aspect),
+    -dot(dir, frame.camUp) / (cosCam * frame.tanHalfFov));
+  let px = (ndc + 1.0) * 0.5 * vec2f(res);
+  if (any(px < vec2f(0.0)) || px.x >= f32(res.x) || px.y >= f32(res.y)) { return; }
+
+  let toLocal = transpose(basisFromNormal(s.ns));
+  let e = evalOpaque(mat, toLocal * wc, toLocal * toLight);
+  if (maxComponent(e.f) <= 0.0) { return; }
+  if (traceOccluded(offsetRay(s.p, s.ng), wc, d * (1.0 - 1e-4))) { return; }
+
+  let opaqueWeight = 1.0 - mat.params.z * (1.0 - mat.params.x);
+  let cosX = abs(dot(s.ns, wc));
+  // Pixel importance of a pinhole camera: 1 / (pixel area on the unit image plane * cos^3).
+  let value = power * e.f * (opaqueWeight * cosX / (frame.pixelArea * d2 * cosCam * cosCam * cosCam));
+  splat(u32(px.y) * res.x + u32(px.x), value);
+}
+
+/**
+ * Sun photons start on a plane perpendicular to the sun, just in front of the
+ * caster nearest the sun. Returns that plane's distance along sunDir.
+ */
+fn photonPlane() -> f32 {
+  var d = -FAR;
+  for (var j = 1u; j <= frame.numCasters; j++) {
+    d = max(d, dot(casters[j].xyz, frame.sunDir) + 1.5 * casters[j].w);
+  }
+  return d;
+}
+
+/** Caster disk radius, enlarged so the sun cone cannot miss the object between the plane and its far side. */
+fn casterRadius(c: vec4f, plane: f32) -> f32 {
+  let sinMax = sqrt(max(0.0, 1.0 - frame.sunCosAngle * frame.sunCosAngle));
+  return c.w + (plane - dot(c.xyz, frame.sunDir) + c.w) * sinMax;
+}
+
+@compute @workgroup_size(${LIGHTTRACE_WORKGROUP})
+fn lightTrace(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= frame.photonCount) { return; }
+  rngState = pcgHash(gid.x ^ pcgHash(frame.seed * 7919u + 0x9e3779b9u));
+  let n = f32(frame.photonCount);
+  var ro: vec3f;
+  var rd: vec3f;
+  var power: vec3f;
+
+  if (rand() < frame.sunPhotonProb) {
+    // Sun photons, aimed only at transmissive objects (anything else cannot form a caustic).
+    // Sampling picks a caster ∝ its projected disk area, then a point on that disk; the
+    // density accounts for overlapping disks so nothing is double counted.
+    let plane = photonPlane();
+    var total = 0.0;
+    for (var j = 1u; j <= frame.numCasters; j++) {
+      let r = casterRadius(casters[j], plane);
+      total += r * r;
+    }
+    let u = rand() * total;
+    var pick = 1u;
+    var acc = 0.0;
+    for (var j = 1u; j <= frame.numCasters; j++) {
+      let r = casterRadius(casters[j], plane);
+      acc += r * r;
+      if (u <= acc) { pick = j; break; }
+    }
+    let sunBasis = basisFromNormal(frame.sunDir);
+    let disk = sampleConcentricDisk(rand2()) * casterRadius(casters[pick], plane);
+    let c = casters[pick].xyz;
+    let p = c + frame.sunDir * (plane - dot(c, frame.sunDir)) + sunBasis[0] * disk.x + sunBasis[1] * disk.y;
+    var covering = 0.0;
+    for (var j = 1u; j <= frame.numCasters; j++) {
+      let cj = casters[j].xyz;
+      let off = p - cj;
+      let perp = off - frame.sunDir * dot(off, frame.sunDir);
+      let r = casterRadius(casters[j], plane);
+      if (dot(perp, perp) <= r * r) { covering += 1.0; }
+    }
+    let irradiance = frame.sunRadiance * (TWO_PI * (1.0 - frame.sunCosAngle));
+    power = irradiance * (PI * total / (max(covering, 1.0) * n * frame.sunPhotonProb));
+    ro = p;
+    rd = -(sunBasis * sampleCone(rand2(), frame.sunCosAngle));
+    // The plane sits inside the scene: anything between it and the sun casts a shadow.
+    if (traceOccluded(ro, -rd, FAR)) { return; }
+  } else {
+    // Area light photons: power-proportional light, uniform point, cosine direction.
+    if (frame.numLights == 0u) { return; }
+    let light = lights[pickLight(rand())];
+    let tri = triangles[light.tri];
+    let uv = rand2();
+    let su = sqrt(uv.x);
+    let b1 = uv.y * su;
+    let e1 = tri.v1.xyz - tri.v0.xyz;
+    let e2 = tri.v2.xyz - tri.v0.xyz;
+    let lp = tri.v0.xyz + e1 * b1 + e2 * (su - b1);
+    var ln = normalize(cross(e1, e2));
+    let lns = tri.n0.xyz * (1.0 - su) + tri.n1.xyz * b1 + tri.n2.xyz * (su - b1);
+    if (dot(ln, lns) < 0.0) { ln = -ln; }
+    let Le = materials[u32(tri.v0.w)].emission.rgb;
+    power = Le * (light.area * PI / (light.pmf * n * (1.0 - frame.sunPhotonProb)));
+    ro = offsetRay(lp, ln);
+    rd = basisFromNormal(ln) * sampleCosineHemisphere(rand2());
+  }
+
+  var lambda = 0.0;
+  var bounces = 0u;
+  for (var b = 0u; b < frame.maxBounces; b++) {
+    let hit = traceClosest(ro, rd, FAR);
+    if (hit.tri == NO_HIT) { break; }
+    let s = surfaceAt(hit, rd);
+    let mat = materials[s.mat];
+    let pT = mat.params.z * (1.0 - mat.params.x);
+    if (bounces > 0u && pT < 1.0) {
+      connectToCamera(s, mat, -rd, power);
+    }
+    // Continue only through glass: other paths are the camera paths' job.
+    if (pT <= 0.0 || rand() >= pT) { break; }
+    let basis = basisFromNormal(s.ns);
+    let V = transpose(basis) * (-rd);
+    var ior = mat.params.w;
+    if (mat.emission.w > 0.0) {
+      if (lambda == 0.0) {
+        let spec = sampleSpectrum(rand());
+        lambda = spec.w;
+        power *= spec.xyz;
+      }
+      ior = dispersedIor(ior, mat.emission.w, lambda);
+    }
+    let bs = sampleDielectric(mat, V, s.frontFace, ior);
+    if (!bs.ok) { break; }
+    power *= bs.weight;
+    rd = fixTerminator(normalize(basis * bs.dir), s.ng, bs.dir.z < 0.0);
+    ro = offsetRay(s.p, select(-s.ng, s.ng, dot(rd, s.ng) > 0.0));
+    bounces++;
+  }
+}
+`;
