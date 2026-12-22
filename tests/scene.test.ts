@@ -185,3 +185,89 @@ test('fly controls: WASD/QE move camera and target together, arrows turn in plac
   assert.ok(cam.basis().forward[1] < 1 && cam.basis().forward[1] > 0.99, 'pitch is clamped short of vertical');
   fly.dispose();
 });
+
+test('volume uniforms: TS writer matches the WGSL Volumes struct layout', async () => {
+  const { volumesStructWGSL } = await import('../packages/helios/src/shaders/volumes.wgsl.ts');
+  const { VOLUME_FLOATS } = await import('../packages/helios/src/render/volumeUniforms.ts');
+  // WGSL host-shareable layout for the member types used here.
+  const types: Record<string, { size: number; align: number }> = {
+    f32: { size: 4, align: 4 }, u32: { size: 4, align: 4 }, vec2f: { size: 8, align: 8 }, vec3f: { size: 12, align: 16 },
+  };
+  const body = volumesStructWGSL.slice(volumesStructWGSL.indexOf('{') + 1, volumesStructWGSL.lastIndexOf('}'));
+  const offsets: Record<string, number> = {};
+  let offset = 0;
+  for (const m of body.matchAll(/(\w+)\s*:\s*(\w+)/g)) {
+    const t = types[m[2]];
+    assert.ok(t, `unexpected member type ${m[2]}`);
+    offset = Math.ceil(offset / t.align) * t.align;
+    offsets[m[1]] = offset / 4;
+    offset += t.size;
+  }
+  assert.equal(Math.ceil(offset / 16) * 16, VOLUME_FLOATS * 4);
+  // Spot-check the indices documented in writeVolumeUniforms.
+  assert.deepEqual(
+    [offsets.cloudsOn, offsets.planetRadius, offsets.windOffset, offsets.sunIrradiance, offsets.ambientTop, offsets.steps,
+      offsets.ambientBottom, offsets.airExtinction, offsets.sunDir, offsets.fogOn, offsets.fogAlbedo, offsets.fogMin, offsets.fogMax],
+    [0, 4, 8, 12, 16, 19, 20, 24, 28, 32, 36, 40, 44],
+  );
+});
+
+test('volume uniforms: clouds need an atmosphere; fog falloff and bounds encode correctly', async () => {
+  const { Environment, Clouds, Fog } = await import('../packages/helios/src/index.ts');
+  const { writeVolumeUniforms, cloudsEnabled, fogEnabled, VOLUME_FLOATS } = await import('../packages/helios/src/render/volumeUniforms.ts');
+  const buf = new ArrayBuffer(VOLUME_FLOATS * 4);
+  const F = new Float32Array(buf);
+  const U = new Uint32Array(buf);
+  const inputs = { clearSkyIrradiance: [Math.PI, Math.PI, Math.PI] as [number, number, number], cloudSteps: 64 };
+
+  const gradient = Environment.gradient();
+  gradient.clouds = new Clouds();
+  assert.equal(cloudsEnabled(gradient), false, 'no atmosphere, no clouds');
+
+  const env = Environment.daylight();
+  env.clouds = new Clouds();
+  env.clouds.altitude = 2;
+  env.clouds.thickness = 3;
+  env.fog = new Fog();
+  env.fog.heightFalloff = Infinity;
+  writeVolumeUniforms(buf, env, inputs);
+  assert.equal(U[0], 1);
+  assert.ok(Math.abs(F[5] - (F[4] + 2)) < 1e-3 && Math.abs(F[6] - (F[4] + 5)) < 1e-3, 'cloud layer radii in km above the planet');
+  assert.ok(Math.abs(F[16] - 1) < 1e-6 + env.nightSky[0], 'sky light above = irradiance / pi');
+  assert.equal(U[19], 64);
+  assert.equal(U[32], 1);
+  assert.equal(F[34], 0, 'infinite falloff height = uniform fog');
+  assert.equal(F[40], Math.fround(-1e20));
+  assert.ok(F[44] > 1e19);
+
+  env.fog.bounds = { min: [-1, 0, -2], max: [1, 3, 2] };
+  env.fog.density = 0;
+  env.clouds.coverage = 0;
+  writeVolumeUniforms(buf, env, inputs);
+  assert.equal(fogEnabled(env), false);
+  assert.equal(U[0], 0);
+  assert.equal(U[32], 0);
+  assert.deepEqual(Array.from(F.slice(40, 43)), [-1, 0, -2]);
+  assert.deepEqual(Array.from(F.slice(44, 47)), [1, 3, 2]);
+});
+
+test('clouds drift with the wind', async () => {
+  const { Clouds } = await import('../packages/helios/src/index.ts');
+  const c = new Clouds();
+  c.wind = [10, -5];
+  c.advance(100).advance(100);
+  assert.ok(Math.abs(c.offset[0] - 2) < 1e-9 && Math.abs(c.offset[1] + 1) < 1e-9, 'm/s × s → km');
+});
+
+test('post effects: bloom and god rays do not restart accumulation; present uniforms match WGSL', async () => {
+  const { Camera } = await import('../packages/helios/src/index.ts');
+  const { presentWGSL } = await import('../packages/helios/src/shaders/present.wgsl.ts');
+  const c = new Camera();
+  const sig = c.signature();
+  c.bloom = 0.2; c.godRays = 1; c.godRayLength = 0.3;
+  assert.equal(c.signature(), sig, 'post effects only change presentation');
+  // PresentPass writes floats 7..9 as bloomKeep, bloomWeight, rayWeight.
+  const body = presentWGSL.slice(presentWGSL.indexOf('struct PresentUniforms'), presentWGSL.indexOf('}'));
+  const names = [...body.matchAll(/(\w+):\s*(vec2u|f32|u32)/g)].flatMap(([, n, t]) => (t === 'vec2u' ? [n, n] : [n]));
+  assert.deepEqual(names.slice(7, 10), ['bloomKeep', 'bloomWeight', 'rayWeight']);
+});

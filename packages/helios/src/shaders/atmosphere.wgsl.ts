@@ -12,8 +12,9 @@
  *
  * The first two depend only on the atmosphere and are rebuilt when it changes.
  * The sky view is rebuilt whenever the sun moves; the path tracer reads it for
- * every ray that escapes the scene. `skyIrradiance` integrates it over the
- * upper hemisphere for auto exposure.
+ * every ray that escapes the scene. The same buffer also holds the cloud
+ * panorama after the LUT (shaders/volumes.wgsl.ts, which also integrates the
+ * sky's irradiance for auto exposure).
  *
  * Units: km and 1/km. The sun disk itself is not in the sky view; the path
  * tracer samples it explicitly.
@@ -76,7 +77,6 @@ struct Atmosphere {
 @group(0) @binding(1) var<storage, read_write> transmittanceLut: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> multiScatterLut: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> skyView: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> irradianceOut: array<vec4f>;
 
 ${skyLookupWGSL}
 
@@ -305,33 +305,5 @@ fn skyViewLut(@builtin(global_invocation_id) gid: vec3u) {
   let az = f32(gid.x) / f32(SKY_LUT_W) * TWO_PI;
   let rd = vec3f(cos(el) * sin(az), sin(el), cos(el) * cos(az));
   skyView[gid.y * SKY_LUT_W + gid.x] = vec4f(skyRadianceAlong(rd), 1.0);
-}
-
-var<workgroup> partial: array<vec3f, 64>;
-
-/** Irradiance on an upward-facing surface from the sky alone (no sun disk, no occluders). */
-@compute @workgroup_size(64)
-fn skyIrradiance(@builtin(local_invocation_index) li: u32) {
-  var e = vec3f(0.0);
-  let dAz = TWO_PI / f32(SKY_LUT_W);
-  for (var y = li; y < SKY_LUT_H; y += 64u) {
-    let v = f32(y) / f32(SKY_LUT_H - 1u);
-    let cc = 1.0 - 2.0 * v;
-    if (cc <= 0.0) { continue; }
-    let el = cc * cc * 0.5 * PI;
-    // d(elevation)/d(row) for el = c^2 * pi/2 with c = 1 - 2 row/(H-1).
-    let dEl = 2.0 * PI * cc / f32(SKY_LUT_H - 1u);
-    let w = sin(el) * cos(el) * dEl * dAz; // cos(theta) * solid angle
-    for (var x = 0u; x < SKY_LUT_W; x++) {
-      e += skyView[y * SKY_LUT_W + x].rgb * w;
-    }
-  }
-  partial[li] = e;
-  workgroupBarrier();
-  if (li == 0u) {
-    var sum = vec3f(0.0);
-    for (var i = 0u; i < 64u; i++) { sum += partial[i]; }
-    irradianceOut[0] = vec4f(sum, 1.0);
-  }
 }
 `;

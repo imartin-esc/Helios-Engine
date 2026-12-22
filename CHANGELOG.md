@@ -106,9 +106,64 @@ How to use this file:
 - Example panel: a `dayCycle` option adds *Time of day* and *Day length*
   sliders and an *Auto exposure* toggle. The Materials example now runs a
   5-minute day instead of using a fixed sun elevation slider.
+- **Volumetric clouds** (`Environment.clouds = new Clouds()`, needs the
+  atmosphere). A layer of cumulus, ray marched through a tileable 3D
+  Perlin-Worley noise texture that is generated on the GPU at start-up. The
+  clouds are lit by the sun and the sky, with multiple-scattering
+  approximation, forward scattering (silver linings) and aerial perspective
+  (distant clouds fade into the haze). They follow the time of day (white at
+  noon, pink at sunset, dark at night).
+  - They cast soft shadows that move across the scene, dim the sky light and
+    the auto exposure, and show in reflections and through glass.
+  - Camera rays (also via mirrors and glass) march the clouds per pixel for
+    sharp detail. All other rays read a 512×128 cloud panorama.
+  - Settings: `coverage`, `density`, `altitude`, `thickness`, `scale`,
+    `detail`, `forwardScattering`, `wind` (m/s), and `advance(seconds)` to
+    animate them. New render setting `cloudSteps`: 32 / 48 / 64 / 96 from
+    Low to Ultra.
+- **Height fog** (`Environment.fog = new Fog()`). A path-traced
+  participating medium, so sunlight and lamps cast light shafts through it
+  and it glows around lights.
+  - Density falls off exponentially with height (`density`, `heightFalloff`,
+    `baseHeight`). Free-flight distances and transmittance have closed
+    forms, so there is no ray marching. Also: `color` (albedo), `anisotropy`
+    (Henyey-Greenstein), and optional `bounds` (a box, e.g. a room).
+  - Low noise: on every ray segment, in-scattered light is estimated at a
+    sampled point, not only on paths that happen to scatter. Lamps use
+    equiangular sampling, which removes the 1/distance² noise next to them.
+  - Shadow rays, sun photons and caustic splats are attenuated by the fog.
+    Cloud shadows reach into the fog too.
+- `Environment.metersPerUnit` (default 1) places the scene under the clouds
+  at the right scale.
+- **Sky** example → **Sky, clouds & time of day**: drifting clouds, plus
+  sliders for cloud cover, density, base altitude, wind and fog. The
+  **Cornell box** example has *Fog density* and *Fog anisotropy* sliders.
+- **Bloom** (`Camera.bloom`, default 0.04). The glow a real lens spreads
+  around very bright light. It is energy conserving and has no threshold: the
+  exposed image is downsampled into up to 7 ever-blurrier levels (13-tap
+  filter, with Karis averaging on the first level against fireflies), summed
+  back up with a tent filter, and this fraction of the image is replaced by the
+  result. Only light far brighter than its surroundings (the sun, lamps,
+  glints) shows a visible halo.
+- **God rays** (`Camera.godRays`, default 0 = off; `Camera.godRayLength`).
+  Screen-space crepuscular rays: sky and clouds well brighter than average
+  near the sun are blurred radially towards it, at half resolution. The blur
+  is a zoom about the sun, sampled evenly in log scale over two cascaded 32-tap
+  passes, so the passes join seamlessly (no noise, no stamped copies) and the
+  rays reach the edges of the screen. Gaps in clouds, columns and leaves throw
+  streaks across the image. `godRayLength` (default 1) shortens them. The effect fades out as the sun leaves the screen
+  or sets. It is cheap compared with fog, whose light shafts are physically
+  traced and also work for lamps and off-screen suns.
+- The bloom and god-ray passes added no measurable frame time in tests (an
+  RTX 4090 at 1100×626, High). They run on the presented image only, so
+  changing them never restarts accumulation.
+- Examples: the **Sky** example has *God rays* (on, 0.8) and *Bloom* sliders.
+  The **Cornell box** has a *Bloom* slider.
 
 ### Changed
 
+- Bloom is on by default (`Camera.bloom = 0.04`), so bright lights and the
+  sun now have a soft glow. Set `camera.bloom = 0` for the previous look.
 - The frame is now *path trace → temporal → denoise → present*. Per-pixel
   buffers live in a new internal `FrameBuffers` object, and accumulation moved
   out of the path tracing shader.
@@ -148,12 +203,27 @@ How to use this file:
   back for debugging and tests.
 - `FrameUniforms` gains a row (`nightSky`, `skyModel`); the path tracer binds
   the sky-view table at binding 9.
+- New `Volumes` uniform block (`render/volumeUniforms.ts`; clouds and fog).
+  The path tracer binds it at binding 10, with the cloud noise texture and
+  its sampler at 11 and 12. The sky-view buffer also holds the cloud
+  panorama, after the sky table. The sky irradiance integration moved to
+  `shaders/volumes.wgsl.ts` and now also returns the clear-sky value and the
+  sunlight let through the clouds.
+- The denoiser now also smooths sky pixels, against other sky pixels only and
+  by luminance. Fog and the cloud march make the sky noisy, and the temporal
+  pass now gives sky pixels a variance estimate.
 
 ### Fixed
 
 - `npm run typecheck` and the library's type build pass again with current TypeScript:
   GPU upload arrays are typed `Float32Array<ArrayBuffer>`, and the tests have their
   own `tsconfig.json` with Node's types.
+- The sky irradiance readback, used for auto exposure and to light the
+  clouds, could stay stale. A sky change made while a readback was in
+  flight was never fetched, so a single jump in time (e.g. to night) kept
+  the old value. Changes in the sky pass now also count as lighting changes
+  for temporal history.
+
 - **Streaks behind bright things while moving**, such as the Cornell box
   light or the sun disk. Bright HDR history took over 100 frames to fade.
   While the camera or lighting moves, every pixel's history luminance is now

@@ -18,8 +18,24 @@ export class Camera {
    * cycles). `exposure` is then added on top as compensation.
    */
   autoExposure = false;
+  /**
+   * Bloom: the glow a real lens spreads around bright light, 0 (off) – 1.
+   * This fraction of the image is replaced by a wide blur of itself, so only
+   * light far brighter than its surroundings (the sun, lamps, glints) shows a
+   * visible halo. Around 0.02–0.06 looks natural.
+   */
+  bloom = 0.04;
+  /**
+   * God rays: streaks of sunlight fanning out from the sun through gaps in
+   * clouds, trees or buildings (a screen-space effect, so the sun must be on
+   * or near the screen). 0 = off, 1 = strong. For physically traced light
+   * shafts that also work with lamps and off-screen suns, use `Environment.fog`.
+   */
+  godRays = 0;
+  /** How far god rays reach from the sun, 0–1. 1 = right across the screen; lower = shorter rays. */
+  godRayLength = 1;
 
-  constructor(init?: Partial<Pick<Camera, 'position' | 'target' | 'up' | 'fov' | 'aperture' | 'focusDistance' | 'exposure' | 'autoExposure'>>) {
+  constructor(init?: Partial<Pick<Camera, 'position' | 'target' | 'up' | 'fov' | 'aperture' | 'focusDistance' | 'exposure' | 'autoExposure' | 'bloom' | 'godRays' | 'godRayLength'>>) {
     Object.assign(this, init);
   }
 

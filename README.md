@@ -58,16 +58,18 @@ WebGPU only works on HTTPS pages (or `localhost`), so put it behind a TLS proxy.
 ## Using the engine
 
 ```ts
-import { Engine, Scene, Mesh, Material, Camera, Environment, OrbitControls, FlyControls, createSphere, createPlane } from 'helios-engine';
+import { Engine, Scene, Mesh, Material, Camera, Environment, Clouds, Fog, OrbitControls, FlyControls, createSphere, createPlane } from 'helios-engine';
 
 const scene = new Scene();
 scene.environment = Environment.daylight();
+scene.environment.clouds = new Clouds(); // volumetric cumulus; .wind and .advance(dt) to animate
+scene.environment.fog = new Fog();       // height fog with light shafts
 scene.add(
   new Mesh(createPlane(20, 20), new Material({ baseColor: [0.5, 0.5, 0.5], roughness: 0.9 })),
   new Mesh(createSphere(1), new Material({ baseColor: [1, 0.8, 0.4], metallic: 1, roughness: 0.2 })).setPosition(0, 1, 0),
 );
 
-const camera = new Camera({ position: [0, 2, 6], target: [0, 1, 0], fov: 40 });
+const camera = new Camera({ position: [0, 2, 6], target: [0, 1, 0], fov: 40, bloom: 0.04, godRays: 0.8 });
 const engine = await Engine.create(document.querySelector('canvas')!, { scene, camera, quality: 'high' });
 new OrbitControls(camera, engine.renderer.canvas);
 const fly = new FlyControls(camera); // WASD / QE / arrow keys

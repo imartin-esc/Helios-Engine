@@ -1,5 +1,6 @@
 import { presentWGSL } from '../../shaders/present.wgsl.ts';
 import type { Tonemap } from '../RenderSettings.ts';
+import type { PostResult } from './PostPass.ts';
 
 const TONEMAP_ID: Record<Tonemap, number> = { none: 0, aces: 1, reinhard: 2 };
 
@@ -11,17 +12,20 @@ export interface PresentFrame {
   outputHeight: number;
   exposureEV: number;
   tonemap: Tonemap;
+  post: PostResult;
 }
 
-/** Fullscreen pass: HDR accumulation -> tonemapped sRGB swapchain. */
+/** Fullscreen pass: HDR accumulation + bloom + god rays -> tonemapped sRGB swapchain. */
 export class PresentPass {
   readonly device: GPUDevice;
   private readonly format: GPUTextureFormat;
   private pipeline: GPURenderPipeline | null = null;
   private readonly uniformBuffer: GPUBuffer;
-  private readonly data = new ArrayBuffer(32);
+  private readonly data = new ArrayBuffer(48);
   private bindGroup: GPUBindGroup | null = null;
   private boundSource: GPUBuffer | null = null;
+  private boundPost = -1;
+  private readonly sampler: GPUSampler;
   private frame = 0;
 
   constructor(device: GPUDevice, format: GPUTextureFormat) {
@@ -29,9 +33,10 @@ export class PresentPass {
     this.format = format;
     this.uniformBuffer = device.createBuffer({
       label: 'present-uniforms',
-      size: 32,
+      size: 48,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.sampler = device.createSampler({ label: 'present-sampler', magFilter: 'linear', minFilter: 'linear' });
   }
 
   async init(): Promise<void> {
@@ -53,18 +58,25 @@ export class PresentPass {
     fl[4] = Math.pow(2, f.exposureEV);
     u[5] = TONEMAP_ID[f.tonemap];
     u[6] = this.frame++;
+    fl[7] = f.post.bloomKeep;
+    fl[8] = f.post.bloomWeight;
+    fl[9] = f.post.rayWeight;
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.data);
 
-    if (!this.bindGroup || this.boundSource !== source) {
+    if (!this.bindGroup || this.boundSource !== source || this.boundPost !== f.post.generation) {
       this.bindGroup = this.device.createBindGroup({
         label: 'present-bg',
         layout: this.pipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: this.uniformBuffer } },
           { binding: 1, resource: { buffer: source } },
+          { binding: 2, resource: f.post.bloom },
+          { binding: 3, resource: f.post.rays },
+          { binding: 4, resource: this.sampler },
         ],
       });
       this.boundSource = source;
+      this.boundPost = f.post.generation;
     }
 
     const pass = encoder.beginRenderPass({

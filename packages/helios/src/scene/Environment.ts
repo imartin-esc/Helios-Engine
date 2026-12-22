@@ -1,5 +1,6 @@
 import { vec3, type Vec3 } from '../math/vec3.ts';
 import { Atmosphere, sunPosition, type SunPositionOptions } from './Atmosphere.ts';
+import type { Clouds, Fog } from './Clouds.ts';
 
 /**
  * Sky + sun. The sun is importance sampled (next-event estimation); the sky is
@@ -11,8 +12,10 @@ import { Atmosphere, sunPosition, type SunPositionOptions } from './Atmosphere.t
  *     the horizon. `sunIntensity` is then the irradiance above the atmosphere.
  *   - `atmosphere` null: a simple zenith/horizon/ground gradient.
  *
- * Planned: HDR environment maps with importance sampling, and volumetric
- * clouds that share the atmosphere's parameters.
+ * Volumes: `clouds` adds a ray-marched cloud layer (needs the atmosphere),
+ * `fog` fills the scene with path-traced height fog.
+ *
+ * Planned: HDR environment maps with importance sampling.
  */
 export class Environment {
   /** Sun elevation above the horizon in radians. */
@@ -26,6 +29,12 @@ export class Environment {
   sunAngularRadius = 0.02;
   /** Physically based sky. When null the gradient below is used. */
   atmosphere: Atmosphere | null = null;
+  /** Volumetric cloud layer, lit by the sun and sky; shades the scene. Needs `atmosphere`. */
+  clouds: Clouds | null = null;
+  /** Height fog filling the scene (path traced: light shafts, glow around lights). */
+  fog: Fog | null = null;
+  /** Size of one scene unit in metres. Places the scene under the clouds at the right scale. */
+  metersPerUnit = 1;
   /** Constant radiance added to the atmosphere's sky (starlight and airglow), so nights are not pitch black. */
   nightSky: Vec3 = [0, 0, 0];
   skyZenith: Vec3 = [0.25, 0.45, 0.85];

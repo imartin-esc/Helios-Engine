@@ -65,6 +65,29 @@ fn planeTolerance(depth: f32, refracted: bool) -> f32 {
   return (depth * params.pixelAngle * 4.0 + depth * 0.01) * select(1.0, 8.0, refracted);
 }
 
+/** Spatial variance over the 3x3 sky neighbours, for sky pixels with short history. */
+fn skyVariance(p: vec2i) -> f32 {
+  let res = vec2i(params.resolution);
+  var m1 = 0.0;
+  var m2 = 0.0;
+  var w = 0.0;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let q = p + vec2i(dx, dy);
+      if (any(q < vec2i(0)) || any(q >= res)) { continue; }
+      let j = u32(q.y) * params.resolution.x + u32(q.x);
+      if (gbuffer[j * 3u].w >= 0.0) { continue; }
+      let l = luminance(current[j].rgb);
+      m1 += l;
+      m2 += l * l;
+      w += 1.0;
+    }
+  }
+  m1 /= w;
+  m2 /= w;
+  return max(0.0, m2 - m1 * m1);
+}
+
 /** Spatial estimate of per-frame luminance variance, for pixels with short history. */
 fn spatialVariance(p: vec2i, pos: vec3f, n: vec3f, mat: f32, depth: f32, refracted: bool) -> f32 {
   let res = vec2i(params.resolution);
@@ -259,7 +282,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let m2 = mix(h1.y, l * l, 1.0 / frames);
   var variance: f32;
   if (sky) {
-    variance = 0.0;
+    // From the moments once there are a few frames (fog and the cloud march
+    // make the sky noisy); the denoiser only smooths sky against sky.
+    variance = select(skyVariance(vec2i(gid.xy)), max(0.0, m2 - m1 * m1), frames >= 4.0);
   } else if (frames < 4.0) {
     variance = spatialVariance(vec2i(gid.xy), pos, n, mat, depth, refracted);
   } else {

@@ -3,6 +3,7 @@ import { bvhWGSL } from './bvh.wgsl.ts';
 import { bsdfWGSL } from './bsdf.wgsl.ts';
 import { spectralWGSL } from './spectral.wgsl.ts';
 import { skyLookupWGSL } from './atmosphere.wgsl.ts';
+import { volumesStructWGSL, cloudsWGSL, fogWGSL } from './volumes.wgsl.ts';
 
 export const PATHTRACE_WORKGROUP = 8;
 export const LIGHTTRACE_WORKGROUP = 64;
@@ -31,6 +32,12 @@ export const CAUSTIC_SCALE = 4096;
  * strategy of bidirectional path tracing). The camera paths drop exactly that
  * path family (camera -> diffuse primary hit -> glass+ -> light) so that
  * nothing is counted twice.
+ *
+ * Volumes (shaders/volumes.wgsl.ts): height fog is path traced with exact
+ * free-flight sampling, next-event estimation and a Henyey-Greenstein phase
+ * function. Clouds are ray marched where a ray escapes to the sky: per pixel
+ * for camera rays and their mirror/glass chains, from a panorama for all
+ * other rays. Sunlight is shadowed by the clouds and attenuated by the fog.
  */
 export const pathtraceWGSL = /* wgsl */ `
 ${commonWGSL}
@@ -48,6 +55,10 @@ ${commonWGSL}
 @group(0) @binding(8) var<storage, read_write> caustic: array<atomic<u32>>;
 // Physically based sky radiance per direction (shaders/atmosphere.wgsl.ts).
 @group(0) @binding(9) var<storage, read> skyView: array<vec4f>;
+// Clouds and fog (render/volumeUniforms.ts), and the cloud noise texture.
+@group(0) @binding(10) var<uniform> volumes: Volumes;
+@group(0) @binding(11) var cloudNoise: texture_3d<f32>;
+@group(0) @binding(12) var cloudSampler: sampler;
 
 const CAUSTIC_SCALE: f32 = ${CAUSTIC_SCALE}.0;
 
@@ -55,6 +66,9 @@ ${bvhWGSL}
 ${bsdfWGSL}
 ${spectralWGSL}
 ${skyLookupWGSL}
+${volumesStructWGSL}
+${cloudsWGSL}
+${fogWGSL}
 
 struct Surface {
   p: vec3f,
@@ -112,6 +126,37 @@ fn sunPdf() -> f32 {
   return 1.0 / (TWO_PI * (1.0 - frame.sunCosAngle));
 }
 
+fn cloudsActive() -> bool {
+  return volumes.cloudsOn != 0u && frame.skyModel == 1u;
+}
+
+/** Scene position (scene units) to cloud space (km, planet centred, scene origin at the viewer). */
+fn toPlanet(p: vec3f) -> vec3f {
+  let k = volumes.kmPerUnit;
+  return vec3f(p.x * k, volumes.viewRadius + p.y * k, p.z * k);
+}
+
+/** Sunlight surviving the clouds and the fog on its way to p (occlusion by geometry not included). */
+fn sunVolumeTransmittance(p: vec3f, wi: vec3f) -> f32 {
+  var t = fogTransmittance(p, wi, FAR);
+  if (cloudsActive() && t > 0.0) { t *= cloudShadowAt(toPlanet(p), rand()); }
+  return t;
+}
+
+/** Sky + clouds seen along an escaping ray. w = sun disk visibility through the clouds. */
+fn skyWithClouds(ro: vec3f, rd: vec3f, primary: bool) -> vec4f {
+  var sky = skyRadiance(rd);
+  if (!cloudsActive()) { return vec4f(sky, 1.0); }
+  if (primary) {
+    // The steps are shared between the pixel's samples: each sample's march is
+    // jittered, so their average is as good as one march with all the steps.
+    let c = marchClouds(toPlanet(ro), rd, max(16u, volumes.steps / frame.spp), rand());
+    return vec4f(sky * c.alpha + c.L, c.transmittance);
+  }
+  let c = sampleCloudView(rd);
+  return vec4f(sky * c.a + c.rgb, c.a);
+}
+
 /** Pick an emissive triangle proportionally to power (binary search on the CDF). */
 fn pickLight(u: f32) -> u32 {
   var lo = 0u;
@@ -167,7 +212,7 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
         if (!traceOccluded(origin, wi, dist * (1.0 - 1e-4))) {
           let Le = materials[u32(tri.v0.w)].emission.rgb;
           let w = powerHeuristic(pdfLight, e.pdf);
-          L += Le * e.f * (abs(Lloc.z) * w / pdfLight);
+          L += Le * e.f * (abs(Lloc.z) * w * fogTransmittance(origin, wi, dist) / pdfLight);
         }
       }
     }
@@ -184,11 +229,68 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
       if (e.pdf > 0.0 && !traceOccluded(origin, wi, FAR)) {
         let pdfSun = sunPdf();
         let w = powerHeuristic(pdfSun, e.pdf);
-        L += frame.sunRadiance * e.f * (abs(Lloc.z) * w / pdfSun);
+        L += frame.sunRadiance * e.f * (abs(Lloc.z) * w * sunVolumeTransmittance(origin, wi) / pdfSun);
       }
     }
   }
   return L;
+}
+
+/** Sunlight scattered towards -rd at the fog point p (per unit scattering coefficient), MIS against phase sampling. */
+fn fogSunAt(p: vec3f, rd: vec3f) -> vec3f {
+  if (!sunEnabled()) { return vec3f(0.0); }
+  let wi = basisFromNormal(frame.sunDir) * sampleCone(rand2(), frame.sunCosAngle);
+  if (traceOccluded(p, wi, FAR)) { return vec3f(0.0); }
+  let ph = hgPhase(dot(rd, wi), volumes.fogG);
+  let pdfSun = sunPdf();
+  return frame.sunRadiance * (ph * powerHeuristic(pdfSun, ph) * sunVolumeTransmittance(p, wi) / pdfSun);
+}
+
+/**
+ * Light from the emissive triangles scattered once by the fog along the ray
+ * segment [0, tSurface]. The scattering point is picked by equiangular
+ * sampling towards a point on a light (Kulla & Fajardo 2012), which cancels
+ * the 1/distance² peak next to a lamp that makes uniform sampling so noisy.
+ * Includes sigma * transmittance to the point; the caller multiplies by the albedo.
+ */
+fn fogLightsSegment(ro: vec3f, rd: vec3f, tSurface: f32) -> vec3f {
+  if (frame.numLights == 0u) { return vec3f(0.0); }
+  let iv = fogInterval(ro, rd, tSurface);
+  if (iv.y <= iv.x) { return vec3f(0.0); }
+  let light = lights[pickLight(rand())];
+  let tri = triangles[light.tri];
+  let uv = rand2();
+  let su = sqrt(uv.x);
+  let b1 = uv.y * su;
+  let e1 = tri.v1.xyz - tri.v0.xyz;
+  let e2 = tri.v2.xyz - tri.v0.xyz;
+  let lp = tri.v0.xyz + e1 * b1 + e2 * (su - b1);
+  var ln = normalize(cross(e1, e2));
+  let lns = tri.n0.xyz * (1.0 - su) + tri.n1.xyz * b1 + tri.n2.xyz * (su - b1);
+  if (dot(ln, lns) < 0.0) { ln = -ln; }
+
+  let delta = dot(lp - ro, rd);
+  let D = max(length(ro + rd * delta - lp), 1e-4);
+  let thA = atan2(iv.x - delta, D);
+  let thB = atan2(min(iv.y, 1e8) - delta, D);
+  if (thB - thA < 1e-7) { return vec3f(0.0); }
+  let t = delta + D * tan(mix(thA, thB, rand()));
+  let pdfT = D / ((thB - thA) * (D * D + (t - delta) * (t - delta)));
+  let x = ro + rd * t;
+  let sigma = fogSigmaAt(x);
+  if (sigma <= 0.0) { return vec3f(0.0); }
+
+  let toLight = lp - x;
+  let dist2 = dot(toLight, toLight);
+  let dist = sqrt(dist2);
+  let wi = toLight / dist;
+  let cosL = dot(-wi, ln);
+  if (cosL <= 1e-6 || traceOccluded(x, wi, dist * (1.0 - 1e-4))) { return vec3f(0.0); }
+  let ph = hgPhase(dot(rd, wi), volumes.fogG);
+  let pdfLight = light.pmf * dist2 / (light.area * cosL);
+  let Le = materials[u32(tri.v0.w)].emission.rgb;
+  let toPoint = sigma * fogTransmittance(ro, rd, t) / pdfT;
+  return Le * (ph * powerHeuristic(pdfLight, ph) * fogTransmittance(x, wi, dist) * toPoint / pdfLight);
 }
 
 /**
@@ -213,15 +315,58 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
   var lastGlass = false;
   let lightTraced = frame.photonCount > 0u;
 
+  // Camera ray, possibly continued through mirrors and smooth glass: sees sharp, per-pixel clouds.
+  var primary = true;
+
   for (var bounce = 0u; bounce < frame.maxBounces; bounce++) {
     let hit = traceClosest(ro, rd, FAR);
 
+    if (volumes.fogOn != 0u) {
+      let tSurface = select(hit.t, FAR, hit.tri == NO_HIT);
+      // Light scattered once by the fog along this segment, estimated on every
+      // ray (not only those that happen to scatter). Sun: a point sampled in
+      // proportion to sigma * transmittance, weighted by the chance of
+      // scattering at all. Far less noisy than collision-only estimates.
+      // Lamps use equiangular sampling instead (see fogLightsSegment).
+      let tFar = fogTransmittance(ro, rd, tSurface);
+      if (tFar < 1.0) {
+        var inscatter = fogLightsSegment(ro, rd, tSurface);
+        let tn = fogSampleDistance(ro, rd, rand() * (1.0 - tFar), tSurface);
+        if (tn < tSurface) { inscatter += (1.0 - tFar) * fogSunAt(ro + rd * tn, rd); }
+        radiance += throughput * volumes.fogAlbedo * inscatter;
+      }
+      // Multiple scattering: the path scatters before reaching the surface (or
+      // the sky) with probability 1 - transmittance. Direct light at that
+      // vertex is already covered by the estimate above.
+      let ts = fogSampleDistance(ro, rd, rand(), tSurface);
+      if (ts < tSurface) {
+        let p = ro + rd * ts;
+        throughput *= volumes.fogAlbedo;
+        // Sampling the phase function exactly: weight 1, pdf = phase value.
+        let next = sampleHG(rd, volumes.fogG, rand2());
+        lastPdf = hgPhase(dot(rd, next), volumes.fogG);
+        lastDelta = false;
+        primary = false;
+        causticPath = false;
+        lastGlass = false;
+        ro = p;
+        rd = next;
+        if (bounce + 1u >= frame.rrDepth) {
+          let q = clamp(maxComponent(throughput), 0.05, 0.95);
+          if (rand() > q) { break; }
+          throughput /= q;
+        }
+        continue;
+      }
+    }
+
     if (hit.tri == NO_HIT) {
-      var env = skyRadiance(rd);
+      let sky = skyWithClouds(ro, rd, primary);
+      var env = sky.rgb;
       let skipSun = lightTraced && causticPath && lastGlass;
       if (sunEnabled() && !skipSun && dot(rd, frame.sunDir) >= frame.sunCosAngle) {
         let w = select(powerHeuristic(lastPdf, sunPdf()), 1.0, lastDelta);
-        env += frame.sunRadiance * w;
+        env += frame.sunRadiance * (w * sky.w);
       }
       radiance += throughput * env;
       break;
@@ -276,6 +421,7 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
     throughput *= bs.weight;
     lastPdf = bs.pdf;
     lastDelta = bs.delta;
+    primary = primary && bs.delta;
     rd = fixTerminator(normalize(basis * bs.dir), s.ng, bs.dir.z < 0.0);
     // Offset to the side of the surface the new ray travels into.
     ro = offsetRay(s.p, select(-s.ng, s.ng, dot(rd, s.ng) > 0.0));
@@ -616,7 +762,7 @@ fn connectToCamera(s: Surface, mat: Material, toLight: vec3f, power: vec3f) {
   let opaqueWeight = 1.0 - mat.params.z * (1.0 - mat.params.x);
   let cosX = abs(dot(s.ns, wc));
   // Pixel importance of a pinhole camera: 1 / (pixel area on the unit image plane * cos^3).
-  let value = power * e.f * (opaqueWeight * cosX / (frame.pixelArea * d2 * cosCam * cosCam * cosCam));
+  let value = power * e.f * (opaqueWeight * cosX * fogTransmittance(s.p, wc, d) / (frame.pixelArea * d2 * cosCam * cosCam * cosCam));
   splat(u32(px.y) * res.x + u32(px.x), value);
 }
 
@@ -683,6 +829,7 @@ fn lightTrace(@builtin(global_invocation_id) gid: vec3u) {
     rd = -(sunBasis * sampleCone(rand2(), frame.sunCosAngle));
     // The plane sits inside the scene: anything between it and the sun casts a shadow.
     if (traceOccluded(ro, -rd, FAR)) { return; }
+    power *= sunVolumeTransmittance(ro, -rd);
   } else {
     // Area light photons: power-proportional light, uniform point, cosine direction.
     if (frame.numLights == 0u) { return; }
@@ -708,6 +855,8 @@ fn lightTrace(@builtin(global_invocation_id) gid: vec3u) {
   for (var b = 0u; b < frame.maxBounces; b++) {
     let hit = traceClosest(ro, rd, FAR);
     if (hit.tri == NO_HIT) { break; }
+    // Fog: light scattered out of the beam is lost to the caustic (camera paths do not pick it up either).
+    power *= fogTransmittance(ro, rd, hit.t);
     let s = surfaceAt(hit, rd);
     let mat = materials[s.mat];
     let pT = mat.params.z * (1.0 - mat.params.x);

@@ -23,6 +23,7 @@ export { Material, type MaterialOptions } from './scene/Material.ts';
 export { Camera } from './scene/Camera.ts';
 export { Environment } from './scene/Environment.ts';
 export { Atmosphere, sunPosition, type SunPositionOptions } from './scene/Atmosphere.ts';
+export { Clouds, Fog } from './scene/Clouds.ts';
 export { createBox, createPlane, createSphere } from './scene/primitives.ts';
 
 export { OrbitControls } from './controls/OrbitControls.ts';

@@ -14,7 +14,7 @@ packages/helios/src/
   accel/       BVH builder (CPU, binned SAH)
   render/      Renderer (frame orchestration), RenderSettings + presets
     passes/    One class per GPU pass (PathTracePass, PresentPass, ...)
-  shaders/     WGSL as TS string modules (common, bvh, bsdf, pathtrace, present)
+  shaders/     WGSL as TS string modules (common, bvh, bsdf, pathtrace, atmosphere, volumes, post, present)
   controls/    OrbitControls (mouse), FlyControls (keyboard)
   math/        vec3 / mat4 helpers (tuples + Float32Array, no classes)
 examples/      One folder per example + shared UI; gallery at examples/index.html
@@ -30,8 +30,9 @@ else is internal and may change in any release.
 ```
 Scene ──compile()──► world-space triangles + BVH + materials + light CDF ──► GPU storage buffers
                                                                                │
-AtmospherePass (compute) ── transmittance + multi-scatter LUTs (on atmosphere change),
-        │                   sky-view LUT + sky irradiance (whenever the sun moves)
+AtmospherePass (compute) ── cloud noise (once), transmittance + multi-scatter LUTs (on atmosphere change),
+        │                   sky-view LUT (whenever the sun moves), cloud panorama + sky irradiance
+        │                   (whenever the sky or clouds change), Volumes uniforms (clouds, fog)
 PathTracePass  lightTrace (compute) ── photons from sun/emitters through glass, splat glass→diffuse hits
                main (compute)       ── camera paths + G-buffer (pixel-centre primary hit) + splats
         │
@@ -40,7 +41,10 @@ TemporalPass (compute)  ── reproject history into the current view (G-buffer
         │
 DenoisePass (compute ×N) ─ à-trous wavelet on albedo-demodulated radiance (strides 1,2,4,8,16)
         │
-PresentPass (fullscreen) ─ exposure · tonemap · sRGB · bilinear upscale
+PostPass (compute) ── exposed copy → bloom down/up chain (≤7 levels) ;
+        │              god rays: sky-near-sun mask → 2 radial blur cascades (half res)
+        │
+PresentPass (fullscreen) ─ exposure · + bloom · + god rays · tonemap · sRGB · bilinear upscale
 ```
 
 Per-pixel buffers (`render/FrameBuffers.ts`): `current`, `gbuffer[2]` and
@@ -86,6 +90,20 @@ Per-pixel buffers (`render/FrameBuffers.ts`): `current`, `gbuffer[2]` and
   sampled explicitly, with its radiance attenuated on the CPU
   (`Atmosphere.transmittance`). Sky irradiance is read back asynchronously
   for auto exposure.
+- **Clouds** (`shaders/volumes.wgsl.ts`) are ray marched where a ray escapes:
+  per pixel for camera rays and their mirror/glass chains (the steps are
+  split between the pixel's samples), from a 512×128 panorama stored after the
+  sky table for all other rays. Sun shadows march towards the sun through
+  the layer. Units are km around the planet centre; `metersPerUnit` maps the
+  scene into it.
+- **Post effects** (`shaders/post.wgsl.ts`) run on the denoised image every
+  presented frame, so changing them never restarts accumulation. Bloom is
+  energy conserving (the image is mixed with its blur pyramid). God rays are
+  screen space: they need the sun on or near the screen, unlike fog shafts.
+- **Fog** is part of the path tracer: analytic free-flight sampling of an
+  exponential height profile, a per-segment single-scattering estimate (sun:
+  sampled ∝ σ·T; lamps: equiangular), and collisions with Henyey-Greenstein
+  phase sampling for multiple scattering.
 - **Scene, material or setting changes** discard history. **Environment
   changes** (a moving sun) keep history but cap it like camera motion does.
   Denoiser setting changes only re-filter.
@@ -106,7 +124,7 @@ Per-pixel buffers (`render/FrameBuffers.ts`): `current`, `gbuffer[2]` and
 ```
  1. Raster G-buffer      depth, normals, material IDs, motion vectors (render pipeline)
  2. Ray-traced lighting  GI, reflections, refraction, shadows from G-buffer (compute; reuses bvh.wgsl/bsdf.wgsl)
- 3. Ray-marched volumes  clouds, atmosphere, fog (compute; froxel or half-res + upsample)
+ 3. Ray-marched volumes  clouds, atmosphere, fog (today inside the path tracer; froxel or half-res + upsample for the hybrid mode)
  4. Denoise / temporal   reprojection + SVGF/A-trous; ReSTIR DI/GI for many lights
  5. Composite + post     bloom, TAA/upscaling, auto exposure, tonemap
  6. Present

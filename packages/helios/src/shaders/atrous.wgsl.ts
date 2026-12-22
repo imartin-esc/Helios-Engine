@@ -64,7 +64,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // Negative filter scale: seen through refracting glass (virtual positions are
   // only approximately planar, so the plane test is relaxed).
   let refracted = g2.w < 0.0;
-  if (g0.w > 0.0 && abs(g2.w) * 16.0 >= f32(params.stepSize)) {
+  // Sky seen directly: smoothed only against other sky pixels and by luminance
+  // (fog and the cloud ray march are noisy there; cloud edges stay sharp).
+  let sky = g0.w < 0.0 && g1.w < 0.0;
+  if (sky || (g0.w > 0.0 && abs(g2.w) * 16.0 >= f32(params.stepSize))) {
     // 3x3 blurred variance for a more stable luminance weight.
     var v = 0.0;
     var vw = 0.0;
@@ -101,10 +104,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         // those by glass object (else they split into unfiltered, flickering
         // islands), with a softer normal test; luminance still stops at edges.
         let sameSurface = select(q1.w == g1.w, matGroup(q1.w) == matGroup(g1.w), refracted);
-        if (q0.w < 0.0 || !sameSurface) { continue; }
+        if (sky) {
+          if (q0.w >= 0.0 || q1.w >= 0.0) { continue; }
+        } else if (q0.w < 0.0 || !sameSurface) { continue; }
         let cq = src[j];
-        let wn = pow(max(0.0, dot(n, q1.xyz)), select(params.sigmaN, 8.0, refracted));
-        let wz = exp(-abs(dot(n, q0.xyz - pos)) / planeTol);
+        let wn = select(pow(max(0.0, dot(n, q1.xyz)), select(params.sigmaN, 8.0, refracted)), 1.0, sky);
+        let wz = select(exp(-abs(dot(n, q0.xyz - pos)) / planeTol), 1.0, sky);
         // Per-channel difference (not just luminance) so hue edges such as
         // dispersion fringes survive while same-coloured noise is smoothed.
         // Behind refracting glass the colour noise comes from dispersion (one

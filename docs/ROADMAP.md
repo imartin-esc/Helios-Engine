@@ -25,13 +25,13 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 
 ## 0.5: Ray-marched volumes
 - ~~Physically based atmosphere sky~~ (done early, with time of day and auto exposure). Next: aerial perspective (haze on distant geometry)
-- Volumetric clouds (raymarched, with temporal reprojection) that share lighting with the atmosphere
-- Height fog / local volumes with light shafts
+- ~~Volumetric clouds that share lighting with the atmosphere~~ (done: cumulus layer, cloud shadows, wind). Next: weather presets (stratus, cirrus), clouds lit by the sun below the horizon at twilight
+- ~~Height fog with light shafts~~ (done: path traced, optional box bounds). Next: heterogeneous local volumes (smoke, density grids) via delta tracking
 
 ## Later
 - ReSTIR DI/GI for many lights
 - Analytic lights (point, spot, rect) alongside emissive meshes
 - Skinned/animated meshes with BVH refit
 - Clearcoat, sheen, anisotropy, subsurface (OpenPBR / glTF extensions)
-- Post stack: bloom, image-based auto exposure (today's meters the sun and sky), lens effects
+- Post stack: ~~bloom~~ and ~~screen-space god rays~~ (done). Next: image-based auto exposure (today's meters the sun and sky), lens flare, dirt, vignette, chromatic aberration
 - Wider device support: fallbacks that avoid optional features, plus mobile presets

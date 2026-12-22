@@ -6,9 +6,11 @@ import { PathTracePass } from './passes/PathTracePass.ts';
 import { TemporalPass, type ViewState } from './passes/TemporalPass.ts';
 import { DenoisePass } from './passes/DenoisePass.ts';
 import { PresentPass } from './passes/PresentPass.ts';
+import { PostPass } from './passes/PostPass.ts';
 import { AtmospherePass } from './passes/AtmospherePass.ts';
 import type { Environment } from '../scene/Environment.ts';
 import { FrameBuffers } from './FrameBuffers.ts';
+import { cloudsEnabled } from './volumeUniforms.ts';
 import { presetSettings, settingsSignature, postSignature, type QualityPreset, type RenderSettings } from './RenderSettings.ts';
 
 export interface RenderStats {
@@ -36,7 +38,8 @@ const AUTO_EXPOSURE_TAU = 0.35;
 /**
  * Frame orchestration:
  *   path trace (radiance + G-buffer) -> temporal reprojection/accumulation
- *   -> à-trous denoise -> present (exposure, tonemap, upscale)
+ *   -> à-trous denoise -> post (bloom, god rays)
+ *   -> present (exposure, tonemap, upscale)
  *
  * The hybrid pipeline (docs/ARCHITECTURE.md) adds a raster G-buffer in front
  * and ray-marched volumes before the denoiser.
@@ -51,6 +54,7 @@ export class Renderer {
   private readonly temporal: TemporalPass;
   private readonly denoise: DenoisePass;
   private readonly present: PresentPass;
+  private readonly post: PostPass;
   private readonly atmosphere: AtmospherePass;
   private buffers: FrameBuffers | null = null;
 
@@ -81,13 +85,14 @@ export class Renderer {
     this.temporal = new TemporalPass(gpu.device);
     this.denoise = new DenoisePass(gpu.device);
     this.present = new PresentPass(gpu.device, gpu.format);
+    this.post = new PostPass(gpu.device);
     this.atmosphere = new AtmospherePass(gpu.device);
   }
 
   static async create(gpu: GPUContext, canvas: HTMLCanvasElement, quality: QualityPreset | RenderSettings = 'high'): Promise<Renderer> {
     const settings = typeof quality === 'string' ? presetSettings(quality) : { ...quality };
     const r = new Renderer(gpu, canvas, settings);
-    await Promise.all([r.pathTrace.init(), r.temporal.init(), r.denoise.init(), r.present.init(), r.atmosphere.init()]);
+    await Promise.all([r.pathTrace.init(), r.temporal.init(), r.denoise.init(), r.present.init(), r.post.init(), r.atmosphere.init()]);
     return r;
   }
 
@@ -193,8 +198,12 @@ export class Renderer {
       reset = true;
     }
     // Environment changes (a moving sun) keep reprojected history, capped like camera motion.
+    // The sky pass also reports changes the environment object doesn't show
+    // (the clouds' sky light, which arrives by GPU readback a frame or two late).
+    const encoder = this.gpu.device.createCommandEncoder({ label: 'helios-frame' });
+    const skyChanged = this.atmosphere.encode(encoder, env, s.cloudSteps);
     const envSig = JSON.stringify(env);
-    const lightingChanged = envSig !== this.environmentSignature;
+    const lightingChanged = envSig !== this.environmentSignature || skyChanged;
     this.environmentSignature = envSig;
     if (lightingChanged && !s.temporalReprojection) reset = true;
     const camSig = camera.signature();
@@ -212,11 +221,10 @@ export class Renderer {
     const pixelAngle = (2 * tanHalf) / rh;
     const spp = Math.max(1, s.samplesPerPixel | 0);
 
-    const encoder = this.gpu.device.createCommandEncoder({ label: 'helios-frame' });
-    this.atmosphere.encode(encoder, env);
     if (!converged) {
       this.pathTrace.encode(encoder, fb, {
         camera, environment: env, settings: s, frameIndex: this.frameIndex, seed: this.seed++, skyView: this.atmosphere.skyView,
+        volumes: { uniforms: this.atmosphere.volumes, noise: this.atmosphere.cloudNoiseView, sampler: this.atmosphere.cloudSampler },
       });
       this.temporal.encode(encoder, fb, {
         previousView: this.previousView,
@@ -239,14 +247,27 @@ export class Renderer {
       this.previousView = { position: [...camera.position], right, up, forward, tanHalfFov: tanHalf, aspect: rw / rh };
       this.cameraSignature = camSig;
     }
+    const exposureEV = camera.exposure + (camera.autoExposure ? this.updateAutoExposure(env) : 0);
+    const basis = camera.basis();
+    const post = this.post.encode(encoder, fb, {
+      exposure: Math.pow(2, exposureEV),
+      bloom: camera.bloom,
+      godRays: env.sunIntensity > 0 ? camera.godRays : 0,
+      godRayLength: camera.godRayLength,
+      sunDirection: env.sunDirection,
+      ...basis,
+      tanHalfFov: tanHalf,
+      aspect: rw / rh,
+    });
     this.present.encode(encoder, fb.output, {
       target: this.context.getCurrentTexture().createView(),
       renderWidth: rw,
       renderHeight: rh,
       outputWidth: this.canvas.width,
       outputHeight: this.canvas.height,
-      exposureEV: camera.exposure + (camera.autoExposure ? this.updateAutoExposure(env) : 0),
+      exposureEV,
       tonemap: s.tonemap,
+      post,
     });
     this.gpu.device.queue.submit([encoder.finish()]);
     this.atmosphere.afterSubmit();
@@ -261,9 +282,11 @@ export class Renderer {
    */
   environmentIlluminance(env: Environment): number {
     const lum = (c: readonly number[]) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    const sun = lum(env.sunIrradiance) * (0.5 + 0.5 * Math.max(0, env.sunDirection[1]));
+    let sun = lum(env.sunIrradiance) * (0.5 + 0.5 * Math.max(0, env.sunDirection[1]));
     let sky: number;
     if (env.atmosphere) {
+      // Half weight: a full drop each time a cloud shadow drifts over the origin makes the exposure pump.
+      if (cloudsEnabled(env)) sun *= 0.5 + 0.5 * this.atmosphere.sunCloudTransmittance;
       sky = lum(this.atmosphere.skyIrradiance) + Math.PI * lum(env.nightSky);
     } else {
       // Gradient sky: roughly halfway between horizon and zenith over the hemisphere.
@@ -312,6 +335,7 @@ export class Renderer {
     this.temporal.destroy();
     this.denoise.destroy();
     this.present.destroy();
+    this.post.destroy();
     this.atmosphere.destroy();
     this.buffers?.destroy();
     this.context.unconfigure();

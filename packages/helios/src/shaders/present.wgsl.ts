@@ -1,6 +1,7 @@
 /**
- * Resolve pass: averages the accumulation buffer, applies exposure and
- * tonemapping, encodes to sRGB and upscales (bilinear) to the canvas size.
+ * Resolve pass: averages the accumulation buffer, applies exposure, adds
+ * bloom and god rays, tonemaps, encodes to sRGB and upscales (bilinear) to
+ * the canvas size.
  */
 export const presentWGSL = /* wgsl */ `
 struct PresentUniforms {
@@ -9,11 +10,18 @@ struct PresentUniforms {
   exposure: f32,      // linear multiplier
   tonemap: u32,       // 0 = none (clamp), 1 = ACES (Hill fit), 2 = Reinhard
   frame: u32,
+  bloomKeep: f32,     // fraction of the image kept (1 - bloom strength)
+  bloomWeight: f32,   // weight of the bloom texture (sum of all levels)
+  rayWeight: f32,     // god-ray strength
   pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: PresentUniforms;
 @group(0) @binding(1) var<storage, read> accum: array<vec4f>;
+// Post effects (render/passes/PostPass.ts), already exposed.
+@group(0) @binding(2) var bloomTex: texture_2d<f32>;
+@group(0) @binding(3) var raysTex: texture_2d<f32>;
+@group(0) @binding(4) var postSampler: sampler;
 
 struct VSOut {
   @builtin(position) pos: vec4f,
@@ -77,6 +85,10 @@ fn fs(@builtin(position) fragPos: vec4f) -> @location(0) vec4f {
   var color = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 
   color = max(color * params.exposure, vec3f(0.0));
+  // Sampled unconditionally (uniform control flow); weights are 0 when off.
+  let bloom = textureSampleLevel(bloomTex, postSampler, uv, 0.0).rgb;
+  let rays = textureSampleLevel(raysTex, postSampler, uv, 0.0).rgb;
+  color = color * params.bloomKeep + bloom * params.bloomWeight + rays * params.rayWeight;
   switch (params.tonemap) {
     case 1u: { color = acesFitted(color); }
     case 2u: { color = color / (1.0 + color); }

@@ -38,6 +38,12 @@ export interface RenderSettings {
    * paths, which is very noisy for small lights such as the sun.
    */
   causticPhotons: number;
+  /**
+   * Ray-march steps through the cloud layer per pixel and frame, for camera
+   * rays that see the sky (shared between the pixel's samples). More =
+   * smoother, sharper clouds; the cost scales with the visible sky.
+   */
+  cloudSteps: number;
   /** Cap on device pixel ratio when sizing the canvas backing store. */
   maxPixelRatio: number;
 }
@@ -57,6 +63,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseIterations: 5,
     denoiseStrength: 5,
     causticPhotons: 65536,
+    cloudSteps: 32,
     maxPixelRatio: 1,
   },
   medium: {
@@ -73,6 +80,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseIterations: 5,
     denoiseStrength: 4,
     causticPhotons: 131072,
+    cloudSteps: 48,
     maxPixelRatio: 1,
   },
   high: {
@@ -89,6 +97,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseIterations: 5,
     denoiseStrength: 4,
     causticPhotons: 262144,
+    cloudSteps: 64,
     maxPixelRatio: 1.5,
   },
   ultra: {
@@ -107,6 +116,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseIterations: 5,
     denoiseStrength: 4,
     causticPhotons: 1048576,
+    cloudSteps: 96,
     maxPixelRatio: 2,
   },
 };
@@ -122,5 +132,5 @@ export function postSignature(s: RenderSettings): string {
 
 /** Settings that change the converged image (and therefore restart accumulation). */
 export function settingsSignature(s: RenderSettings): string {
-  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing].join(',');
+  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing, s.cloudSteps].join(',');
 }

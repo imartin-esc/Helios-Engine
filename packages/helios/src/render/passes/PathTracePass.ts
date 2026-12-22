@@ -16,8 +16,10 @@ export interface PathTraceFrame {
   /** Frames traced since the renderer started (decorrelates random numbers). */
   frameIndex: number;
   seed: number;
-  /** Sky radiance LUT from the atmosphere pass (bound even when the gradient sky is used). */
+  /** Sky radiance LUT and cloud panorama from the atmosphere pass (bound even when the gradient sky is used). */
   skyView: GPUBuffer;
+  /** Cloud and fog uniforms, cloud noise and its sampler (from the atmosphere pass). */
+  volumes: { uniforms: GPUBuffer; noise: GPUTextureView; sampler: GPUSampler };
 }
 
 /**
@@ -100,6 +102,11 @@ export class PathTracePass {
       { binding: 3, resource: { buffer: this.materialBuffer! } },
       { binding: 4, resource: { buffer: this.lightBuffer! } },
     ];
+    const volumeEntries: GPUBindGroupEntry[] = [
+      { binding: 10, resource: { buffer: f.volumes.uniforms } },
+      { binding: 11, resource: f.volumes.noise },
+      { binding: 12, resource: f.volumes.sampler },
+    ];
     if (this.bindGroups.size > 16) this.bindGroups.clear();
 
     // 1. Light tracing: splat caustics into fb.caustic.
@@ -111,7 +118,7 @@ export class PathTracePass {
         lbg = this.device.createBindGroup({
           label: 'lighttrace-bg',
           layout: this.lightPipeline.getBindGroupLayout(0),
-          entries: [...shared, { binding: 7, resource: { buffer: this.casterBuffer! } }, { binding: 8, resource: { buffer: fb.caustic } }],
+          entries: [...shared, ...volumeEntries, { binding: 7, resource: { buffer: this.casterBuffer! } }, { binding: 8, resource: { buffer: fb.caustic } }],
         });
         this.bindGroups.set(lkey, lbg);
       }
@@ -135,6 +142,7 @@ export class PathTracePass {
           { binding: 6, resource: { buffer: fb.gbufferCurrent } },
           { binding: 8, resource: { buffer: fb.caustic } },
           { binding: 9, resource: { buffer: f.skyView } },
+          ...volumeEntries,
         ],
       });
       this.bindGroups.set(key, bg);
