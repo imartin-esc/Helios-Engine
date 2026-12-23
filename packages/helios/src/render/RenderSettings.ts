@@ -56,6 +56,13 @@ export interface RenderSettings {
    * bounds texture memory: about 5.6 MB per texture at 1024, 22 MB at 2048.
    */
   maxTextureSize: number;
+  /**
+   * Draw the first random numbers of each path (pixel jitter, lens, light and
+   * BSDF choices at the first bounces) from blue noise instead of white
+   * noise. Same average, but the error is spread evenly across neighbouring
+   * pixels, so it looks finer and the denoiser removes it much better.
+   */
+  blueNoise: boolean;
   /** Cap on device pixel ratio when sizing the canvas backing store. */
   maxPixelRatio: number;
 }
@@ -77,6 +84,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     causticPhotons: 65536,
     cloudSteps: 32,
     maxTextureSize: 512,
+    blueNoise: true,
     maxPixelRatio: 1,
   },
   medium: {
@@ -95,6 +103,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     causticPhotons: 131072,
     cloudSteps: 48,
     maxTextureSize: 1024,
+    blueNoise: true,
     maxPixelRatio: 1,
   },
   high: {
@@ -113,6 +122,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     causticPhotons: 262144,
     cloudSteps: 64,
     maxTextureSize: 1024,
+    blueNoise: true,
     maxPixelRatio: 1.5,
   },
   ultra: {
@@ -133,6 +143,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     causticPhotons: 1048576,
     cloudSteps: 96,
     maxTextureSize: 2048,
+    blueNoise: true,
     maxPixelRatio: 2,
   },
 };

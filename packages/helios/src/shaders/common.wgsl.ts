@@ -29,6 +29,7 @@ struct FrameUniforms {
   fireflyClamp: f32,   rrDepth: u32, photonCount: u32, numCasters: u32,
   sunPhotonProb: f32,  lightPower: f32, pixelArea: f32, filterRadius: f32,
   nightSky: vec3f,     skyModel: u32,   // skyModel: 0 = gradient, 1 = atmosphere LUT
+  blueNoiseDims: u32,  pad0: u32, pad1: u32, pad2: u32, // leading dimensions of each camera sample drawn from blue noise
 }
 
 // v0.w = material index, n0.w = light selection pdf / area (0 if not emissive)
@@ -76,17 +77,12 @@ fn pcgHash(v: u32) -> u32 {
   return (word >> 22u) ^ word;
 }
 
-fn rand() -> f32 {
+/** White-noise uniform in [0, 1). The path tracer's rand() adds blue noise on top. */
+fn randWhite() -> f32 {
   rngState = rngState * 747796405u + 2891336453u;
   var w = ((rngState >> ((rngState >> 28u) + 4u)) ^ rngState) * 277803737u;
   w = (w >> 22u) ^ w;
   return f32(w >> 8u) * (1.0 / 16777216.0);
-}
-
-fn rand2() -> vec2f {
-  let a = rand();
-  let b = rand();
-  return vec2f(a, b);
 }
 
 // ---------------------------------------------------------------- helpers

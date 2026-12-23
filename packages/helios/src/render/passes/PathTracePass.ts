@@ -7,8 +7,11 @@ import type { FrameBuffers } from '../FrameBuffers.ts';
 import { createComputePipeline, bufferKey } from '../gpuUtil.ts';
 import { TextureArrayBuilder, type TextureArray } from '../TextureArray.ts';
 import type { Texture } from '../../scene/Texture.ts';
+import { blueNoiseTexels, BLUE_NOISE_SIZE, BLUE_NOISE_CHANNELS } from '../blueNoise.ts';
 
-const UNIFORM_SIZE = 208;
+const UNIFORM_SIZE = 224;
+/** Leading random numbers of each camera sample drawn from blue noise (pixel jitter, lens and the first bounces). */
+export const BLUE_NOISE_DIMS = 16;
 const MAX_PHOTONS = 65535 * LIGHTTRACE_WORKGROUP;
 
 export interface PathTraceFrame {
@@ -57,6 +60,8 @@ export class PathTracePass {
   /** Identity of the uploaded texture set: texture ids + max size. */
   private textureKey = '';
   private readonly textureSampler: GPUSampler;
+  private readonly blueNoise: GPUTexture;
+  private readonly blueNoiseView: GPUTextureView;
 
   triangleCount = 0;
   lightCount = 0;
@@ -75,6 +80,15 @@ export class PathTracePass {
       label: 'material-textures', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
       addressModeU: 'repeat', addressModeV: 'repeat',
     });
+    this.blueNoise = device.createTexture({
+      label: 'blue-noise', size: [BLUE_NOISE_SIZE, BLUE_NOISE_SIZE], format: 'rgba32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: this.blueNoise }, blueNoiseTexels(),
+      { bytesPerRow: BLUE_NOISE_SIZE * BLUE_NOISE_CHANNELS * 4 }, [BLUE_NOISE_SIZE, BLUE_NOISE_SIZE],
+    );
+    this.blueNoiseView = this.blueNoise.createView();
   }
 
   async init(): Promise<void> {
@@ -178,6 +192,7 @@ export class PathTracePass {
       { binding: 12, resource: f.volumes.sampler },
       { binding: 13, resource: this.textures.view },
       { binding: 14, resource: this.textureSampler },
+      { binding: 15, resource: this.blueNoiseView },
     ];
     if (this.bindGroups.size > 16) this.bindGroups.clear();
 
@@ -282,6 +297,7 @@ export class PathTracePass {
     F[46] = ((2 * tanHalf * (width / height)) / width) * ((2 * tanHalf) / height);
     F[47] = Math.max(0, settings.antialiasing);
     F.set(env.atmosphere ? env.nightSky : [0, 0, 0], 48); U[51] = env.atmosphere ? 1 : 0;
+    U[52] = settings.blueNoise ? BLUE_NOISE_DIMS : 0;
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
     return photons;
   }
@@ -302,6 +318,7 @@ export class PathTracePass {
       b?.destroy();
     }
     this.textures.texture.destroy();
+    this.blueNoise.destroy();
   }
 }
 

@@ -221,6 +221,25 @@ How to use this file:
   changing them never restarts accumulation.
 - Examples: the **Sky** example has *God rays* (on, 0.8) and *Bloom* sliders.
   The **Cornell box** has a *Bloom* slider.
+- **Blue-noise sampling** (`RenderSettings.blueNoise`, on in every preset).
+  The first random numbers of each camera path come from a tileable 64×64
+  blue-noise texture instead of white noise. They drive pixel jitter, the
+  lens, the light choice and the point on the light, and the BSDF directions
+  of the first bounces. Neighbouring pixels then get evenly spread values, so
+  the noise of each frame is finer grained, looks smoother and denoises
+  better. Each sample shifts the texture by a fresh random offset, so the
+  result stays unbiased and converges to the same image.
+  - 2D samples take one blue-noise value and place it on the unit square
+    along a Hilbert curve. Two separate masks, one per axis, would spread each
+    coordinate but not the points. Picking a light and a point on it shares
+    one 2D sample.
+  - Measured on the Cornell box (direct light, one frame): error after a 3×3
+    blur 29% lower, after 7×7 40% lower. With the denoiser, error is 12–25%
+    lower after 4–16 frames. Scenes lit mostly by multiple bounces (Sponza's
+    interior) gain less, since blue noise only covers the first decisions of
+    each path. No measurable frame-time cost.
+  - The texture is made at start-up by void-and-cluster (about 90 ms) and
+    never changes. Examples: a *Blue noise* checkbox, to compare.
 
 ### Changed
 
@@ -307,6 +326,17 @@ How to use this file:
   pass now gives sky pixels a variance estimate.
 
 ### Fixed
+
+- **Bloom no longer lingers after the sun goes behind an edge.** Pixels next
+  to the sun get a few anti-aliasing samples of the sun disk itself, which is
+  thousands of times brighter than the surface. When the camera moved and the
+  sun went behind a column, that stale sunlight stayed in the surface's
+  history and faded over hundreds of frames (longer, the brighter the sun),
+  glowing through the bloom. The history clamp now bounds how far a pixel's
+  own noise statistics may widen it, so the stale sunlight is cut within the
+  move. Measured in Sponza: the brightest stale pixel was 2,000× too bright
+  after 240 frames; it is now exact by the end of the move. Ghosting and
+  brightness while moving are unchanged.
 
 - **Indirect light no longer starts dark.** After the image restarted, the
   denoiser rejected the rare bright samples that carry most bounce light (as

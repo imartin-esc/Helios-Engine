@@ -8,7 +8,7 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - ~~Spatial denoiser (SVGF / edge-avoiding À-trous) driven by albedo and normal guides~~ (done)
 - Specular-aware reprojection for reflections, and separate diffuse/specular denoising
 - ~~Caustics via light tracing; spectral dispersion~~ (done). Next: caustics seen in mirrors/through glass (currently camera paths only), and photon guiding for area lights
-- Blue-noise / low-discrepancy sampling in place of the PCG white noise
+- ~~Blue-noise sampling for the first dimensions of each path~~ (done). Next: spatiotemporal blue noise (also well spread over frames) or a scrambled Sobol sampler for the deeper bounces
 - GPU timestamp queries, plus a dynamic-resolution controller that targets a frame time
 
 ## 0.3: Content pipeline

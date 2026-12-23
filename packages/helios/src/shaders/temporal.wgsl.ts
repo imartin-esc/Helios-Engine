@@ -260,8 +260,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // its whole history, see the rare bright samples: widen the luma range
     // towards them. Only partly (0.3): at a moving shadow edge those moments
     // also hold the change itself, and fully trusting them let shadows trail.
+    // Capped at four times the neighbourhood mean (so the box reaches about
+    // seven times the mean): a pixel at the edge of the sun gets a few
+    // anti-aliasing samples of the sun disk itself, thousands of times
+    // brighter than the surface. Uncapped, those samples held the box open
+    // after the sun went behind the edge, and the stale sunlight then faded
+    // over hundreds of frames, glowing through the bloom.
     if (h1.z >= 4.0) {
-      sigma.x = max(sigma.x, 0.3 * sqrt(max(h1.y - h1.x * h1.x, 0.0)) * luminance(albedo));
+      let wide = 0.3 * sqrt(max(h1.y - h1.x * h1.x, 0.0)) * luminance(albedo);
+      sigma.x = max(sigma.x, min(wide, 4.0 * max(m1c.x, 0.0)));
     }
     // Views via glass are noisy (one wavelength per sample with dispersion):
     // a wider box there, or the clip would chase the noise.

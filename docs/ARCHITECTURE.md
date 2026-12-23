@@ -83,6 +83,10 @@ Per-pixel buffers (`render/FrameBuffers.ts`): `current`, `gbuffer[2]` and
   random point of a tent filter (`antialiasing` radius) around the pixel. The
   G-buffer stays at the pixel centre. Sky pixels accumulate too, reprojected
   by direction.
+- **Random numbers:** the first 16 dimensions of each camera sample read a
+  64×64 blue-noise texture (four void-and-cluster masks) at the pixel plus a
+  random offset per sample and dimension; 2D samples map one value along a
+  Hilbert curve. Later dimensions and the light tracer use PCG white noise.
 - **Dispersion** is lazily spectral: paths are RGB until their first dispersive
   refraction, then they carry a single wavelength, drawn in proportion to its
   luminance so that only the hue is noisy.

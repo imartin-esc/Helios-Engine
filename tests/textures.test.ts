@@ -125,3 +125,25 @@ test('auto exposure: the meter averages log luminance between percentiles', asyn
   h[bin(-10)] = 300; h[bin(-2)] = 670; h[bin(15)] = 30;
   assert.ok(Math.abs(meterHistogram(h)! - centre(bin(-2))) < 1e-9);
 });
+
+test('blue noise: void-and-cluster ranks every level once and spreads them evenly', async () => {
+  const { voidAndCluster, blueNoiseTexels, BLUE_NOISE_SIZE, BLUE_NOISE_CHANNELS } = await import('../packages/helios/src/render/blueNoise.ts');
+  const size = 32, n = size * size;
+  const mask = voidAndCluster(size, 7);
+  assert.equal(new Set(mask).size, n, 'a permutation of the levels');
+  assert.ok(mask.every((v) => v > 0 && v < 1));
+  assert.deepEqual(voidAndCluster(size, 7), mask, 'deterministic');
+  // Blue noise: 4×4 block averages vary far less than for white noise (std ≈ 0.072).
+  const blockStd = (a: ArrayLike<number>) => {
+    const means: number[] = [];
+    for (let by = 0; by < size; by += 4) for (let bx = 0; bx < size; bx += 4) {
+      let s = 0;
+      for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) s += a[(by + y) * size + bx + x];
+      means.push(s / 16);
+    }
+    const mu = means.reduce((x, y) => x + y) / means.length;
+    return Math.sqrt(means.reduce((x, y) => x + (y - mu) ** 2, 0) / means.length);
+  };
+  assert.ok(blockStd(mask) < 0.045, `block std ${blockStd(mask)}`);
+  assert.equal(blueNoiseTexels().length, BLUE_NOISE_SIZE * BLUE_NOISE_SIZE * BLUE_NOISE_CHANNELS);
+});

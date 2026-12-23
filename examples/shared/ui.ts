@@ -125,6 +125,8 @@ const INFO = {
     'Meter what is in view and adjust exposure automatically, like your eyes or a camera: shaded interiors brighten, though they still look darker than daylight. Off keeps a fixed exposure, so dusk and night go properly dark. The Exposure slider still applies on top.',
   quality:
     'Loads a preset for all renderer settings below. Low suits integrated GPUs and laptops, High an RTX 4070-class GPU, Ultra is for reference-quality stills. You can still adjust any setting afterwards.',
+  blueNoise:
+    'Spread the random numbers of neighbouring pixels evenly (blue noise) instead of independently (white noise). Each frame has the same amount of noise, but finer grained, so it looks smoother and the denoiser cleans it up better, especially while moving. Turn it off to compare.',
   reproject:
     'When the camera moves, reuse the image accumulated so far by reprojecting it into the new view instead of starting from black. Only newly revealed areas start from scratch. Turn it off to compare.',
   resolutionScale:
@@ -242,7 +244,12 @@ function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement
   reproject.checked = engine.settings.temporalReprojection;
   reproject.addEventListener('change', () => (engine.settings.temporalReprojection = reproject.checked));
   refreshers.push(() => (reproject.checked = engine.settings.temporalReprojection));
-  top.append(controlRow('Quality', INFO.quality, quality), controlRow('Temporal reprojection', INFO.reproject, reproject));
+  const blue = document.createElement('input');
+  blue.type = 'checkbox';
+  blue.checked = engine.settings.blueNoise;
+  blue.addEventListener('change', () => (engine.settings.blueNoise = blue.checked));
+  refreshers.push(() => (blue.checked = engine.settings.blueNoise));
+  top.append(controlRow('Quality', INFO.quality, quality), controlRow('Temporal reprojection', INFO.reproject, reproject), controlRow('Blue noise', INFO.blueNoise, blue));
   if (opts.dayCycle) {
     const auto = document.createElement('input');
     auto.type = 'checkbox';

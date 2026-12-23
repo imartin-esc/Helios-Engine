@@ -3,6 +3,7 @@ import { bvhWGSL } from './bvh.wgsl.ts';
 import { bsdfWGSL } from './bsdf.wgsl.ts';
 import { spectralWGSL } from './spectral.wgsl.ts';
 import { skyLookupWGSL } from './atmosphere.wgsl.ts';
+import { BLUE_NOISE_SIZE } from '../render/blueNoise.ts';
 import { volumesStructWGSL, cloudsWGSL, fogWGSL } from './volumes.wgsl.ts';
 
 export const PATHTRACE_WORKGROUP = 8;
@@ -62,6 +63,79 @@ ${commonWGSL}
 // Material textures, one per layer, all the same size (render/TextureArray.ts).
 @group(0) @binding(13) var materialTextures: texture_2d_array<f32>;
 @group(0) @binding(14) var materialSampler: sampler;
+// Tileable blue noise, four independent masks (render/blueNoise.ts).
+@group(0) @binding(15) var blueNoise: texture_2d<f32>;
+
+// ------------------------------------------------------------- random numbers
+// The first frame.blueNoiseDims random numbers of each camera sample come from
+// blue noise: dimension d reads mask d % 4 at the pixel plus an offset hashed
+// from (sample, d). Neighbouring pixels thus get evenly spread values for the
+// same decision (pixel jitter, light choice, BSDF direction...), so the error
+// of a frame is high-frequency noise that the denoiser removes far better than
+// white noise. Each sample uses a fresh random offset, so every pixel still
+// sees uniformly distributed, independent values over time (unbiased).
+// Later dimensions, and the light tracer, use white noise.
+const BLUE_NOISE_MASK: u32 = ${BLUE_NOISE_SIZE - 1}u;
+var<private> sampleDim: u32 = 0u;
+var<private> blueDims: u32 = 0u;
+var<private> bluePixel: vec2u;
+var<private> blueSeed: u32;
+
+/** Start a new camera sample: its first dimensions use blue noise. */
+fn beginBlueNoiseSample(pixel: vec2u, sampleIndex: u32) {
+  sampleDim = 0u;
+  blueDims = frame.blueNoiseDims;
+  bluePixel = pixel;
+  blueSeed = pcgHash(sampleIndex * 0x9e3779b9u + frame.seed * 0x632be5abu);
+}
+
+fn rand() -> f32 {
+  let d = sampleDim;
+  sampleDim++;
+  if (d >= blueDims) { return randWhite(); }
+  let h = pcgHash(blueSeed ^ (d * 0x85ebca6bu));
+  let p = (bluePixel + vec2u(h, h >> 8u)) & vec2u(BLUE_NOISE_MASK);
+  let v = textureLoad(blueNoise, p, 0)[d & 3u];
+  // Spread each of the mask's levels over its whole interval.
+  return fract(v + (randWhite() - 0.5) * ${(1 / (BLUE_NOISE_SIZE * BLUE_NOISE_SIZE)).toExponential(6)});
+}
+
+/**
+ * 2D sample. Within the blue-noise dimensions it uses ONE blue-noise value,
+ * mapped onto the unit square along a Hilbert curve (64×64 cells, one per mask
+ * level, jittered within the cell). The curve keeps nearby values in nearby
+ * cells, so pixels whose values are evenly spread get points evenly spread in
+ * 2D. Two independent masks, one per axis, would spread each coordinate on its
+ * own but not the points.
+ */
+fn rand2() -> vec2f {
+  if (sampleDim >= blueDims) {
+    sampleDim++;
+    let a = randWhite();
+    let b = randWhite();
+    return vec2f(a, b);
+  }
+  let cell = hilbertCell(min(u32(rand() * ${BLUE_NOISE_SIZE * BLUE_NOISE_SIZE}.0), ${BLUE_NOISE_SIZE * BLUE_NOISE_SIZE - 1}u));
+  let j = vec2f(randWhite(), randWhite());
+  return (vec2f(cell) + j) * ${(1 / BLUE_NOISE_SIZE).toFixed(8)};
+}
+
+/** Cell of the ${BLUE_NOISE_SIZE}×${BLUE_NOISE_SIZE} Hilbert curve at distance d along it. */
+fn hilbertCell(d: u32) -> vec2u {
+  var t = d;
+  var p = vec2u(0u);
+  for (var s = 1u; s < ${BLUE_NOISE_SIZE}u; s *= 2u) {
+    let rx = 1u & (t / 2u);
+    let ry = 1u & (t ^ rx);
+    if (ry == 0u) {
+      if (rx == 1u) { p = vec2u(s - 1u) - p; }
+      p = p.yx;
+    }
+    p += vec2u(s * rx, s * ry);
+    t /= 4u;
+  }
+  return p;
+}
 
 const CAUSTIC_SCALE: f32 = ${CAUSTIC_SCALE}.0;
 
@@ -282,10 +356,14 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
   var L = vec3f(0.0);
 
   if (frame.numLights > 0u) {
-    let li = pickLight(rand());
+    // One 2D sample picks the light and the point on it: the part of u.x within
+    // the chosen light's CDF interval is reused, so blue noise spreads the
+    // sampled points evenly over all lights together.
+    var uv = rand2();
+    let li = pickLight(uv.x);
     let light = lights[li];
     let tri = triangles[light.tri];
-    let uv = rand2();
+    uv.x = clamp((uv.x - (light.cdf - light.pmf)) / max(light.pmf, 1e-30), 0.0, 0.99999994);
     let su = sqrt(uv.x);
     let b0 = 1.0 - su;
     let b1 = uv.y * su;
@@ -811,11 +889,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let wavelengthSeed = pcgHash(pixel * 0x2c9277b5u + 17u);
   for (var sIdx = 0u; sIdx < frame.spp; sIdx++) {
     let n = frame.frameIndex * frame.spp + sIdx;
+    beginBlueNoiseSample(gid.xy, sIdx);
     wavelengthU = f32((n * 0x9e3779b9u + wavelengthSeed) >> 8u) * (1.0 / 16777216.0);
     // Anti-aliasing: each sample goes through a random point of a tent (triangle)
     // filter centred on the pixel. Accumulation over frames then averages the
     // edges; radius 0 traces through the pixel centre (aliased).
-    let jitter = 0.5 + vec2f(tentSample(rand()), tentSample(rand())) * frame.filterRadius;
+    let aa = rand2();
+    let jitter = 0.5 + vec2f(tentSample(aa.x), tentSample(aa.y)) * frame.filterRadius;
     let ndc = (vec2f(gid.xy) + jitter) / vec2f(res) * 2.0 - 1.0;
     var rd = normalize(
       frame.camForward
