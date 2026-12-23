@@ -38,6 +38,8 @@ export interface PostFrame {
   godRayLength: number;
   /** Lens flare strength (0 = off). */
   lensFlare: number;
+  /** Light seen straight from sources (PathTracePass.directLight), the flare's input; no flare without it. */
+  directLight: GPUTexture | null;
   sunDirection: Vec3;
   /** Camera basis and lens, to find the sun on screen. */
   right: Vec3;
@@ -125,7 +127,9 @@ export class PostPass {
     const levels = t.down.length;
     const sun = this.sunOnScreen(f);
     const rays = f.godRays > 0 && sun.fade > 0 ? f.godRays * sun.fade : 0;
-    const flare = Math.max(0, f.lensFlare);
+    // Same size as this frame's image, or the flare waits for the path tracer to catch up.
+    const directOk = !!f.directLight && f.directLight.width === fb.width && f.directLight.height === fb.height;
+    const flare = directOk ? Math.max(0, f.lensFlare) : 0;
     const result: PostResult = {
       bloom: t.bloomView,
       rays: t.raysView,
@@ -167,7 +171,7 @@ export class PostPass {
     };
 
     const pass = encoder.beginComputePass({ label: 'post' });
-    const run = (entry: Entry, s: number, size: [number, number], res: { src?: GPUTexture; dst: GPUTexture; add?: GPUTexture; add2?: GPUTexture }) => {
+    const run = (entry: Entry, s: number, size: [number, number], res: { src?: GPUTexture; dst: GPUTexture; add?: GPUTexture; add2?: GPUTexture; direct?: GPUTexture }) => {
       const pipeline = this.pipelines![entry];
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, this.bindGroup(entry, s, fb, res));
@@ -198,7 +202,7 @@ export class PostPass {
       run('godRayBlur', param(half, half, { logRange, decay: RAY_DECAY }), half, { src: t.raysA, dst: t.rays });
     }
     if (flare > 0) {
-      run('flareSource', param(full, size(t.flareSrc)), size(t.flareSrc), { src: t.full, dst: t.flareSrc });
+      run('flareSource', param(full, size(t.flareSrc)), size(t.flareSrc), { direct: f.directLight!, dst: t.flareSrc });
       run('downsample', param(size(t.flareSrc), size(t.flareA)), size(t.flareA), { src: t.flareSrc, dst: t.flareA });
       [t.flareB, t.flareBPrev, t.flareBPrev2] = [t.flareBPrev2, t.flareB, t.flareBPrev];
       [t.flare, t.flarePrev] = [t.flarePrev, t.flare];
@@ -273,9 +277,9 @@ export class PostPass {
     return this.targets;
   }
 
-  private bindGroup(entry: Entry, slot: number, fb: FrameBuffers, res: { src?: GPUTexture; dst: GPUTexture; add?: GPUTexture; add2?: GPUTexture }): GPUBindGroup {
+  private bindGroup(entry: Entry, slot: number, fb: FrameBuffers, res: { src?: GPUTexture; dst: GPUTexture; add?: GPUTexture; add2?: GPUTexture; direct?: GPUTexture }): GPUBindGroup {
     // The source buffers alternate with the frame parity, so they are part of the key.
-    const key = [entry, slot, res.src?.label, res.dst.label, res.add?.label, res.add2?.label, entry === 'godRayMask' ? fb.parity : '', entry === 'prepare' ? 'o' : ''].join('|');
+    const key = [entry, slot, res.src?.label, res.dst.label, res.add?.label, res.add2?.label, res.direct?.label, entry === 'godRayMask' ? fb.parity : '', entry === 'prepare' ? 'o' : ''].join('|');
     let bg = this.bindGroups.get(key);
     if (!bg) {
       const entries: GPUBindGroupEntry[] = [
@@ -289,6 +293,7 @@ export class PostPass {
       if (entry === 'downsample' || entry === 'upsample' || entry === 'godRayBlur' || entry === 'lensFlare') entries.push({ binding: 4, resource: this.sampler });
       if (res.add) entries.push({ binding: 6, resource: res.add.createView() });
       if (res.add2) entries.push({ binding: 7, resource: res.add2.createView() });
+      if (res.direct) entries.push({ binding: 8, resource: res.direct.createView() });
       bg = this.device.createBindGroup({ label: `post-${entry}-${slot}`, layout: this.pipelines![entry].getBindGroupLayout(0), entries });
       this.bindGroups.set(key, bg);
     }

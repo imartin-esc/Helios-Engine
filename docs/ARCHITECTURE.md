@@ -166,12 +166,33 @@ approximations as they go down, all built on that visibility buffer:
 | Ultra  | path traced  | path traced, many bounces | path traced |
 | High   | path traced  | path traced; long paths end in the probe cache | path traced |
 | Medium | ray-traced shadows (sun + sampled lights) | 1 traced bounce at half resolution, then probes | traced on smooth surfaces, probes on rough |
-| Low    | ray-traced shadows at reduced rate, or shadow maps | irradiance probes (DDGI-style, ray-traced a few rays per probe per frame) + screen-space AO | sky/probes + screen-space reflections |
+| Low    | ray-traced shadows (shadow maps for the slowest GPUs, later) | irradiance probes (DDGI-style) + screen-space AO (later) | traced on smooth surfaces, probes on rough |
 
-The shared new piece is a probe volume (irradiance and visibility per probe,
-updated by ray tracing over time), which lights Low and Medium on its own and
-lets High end paths early with little bias. `RenderStats.gpuPassMs` (GPU
-timestamps per pass) measures each step.
+**Irradiance probes** (`giProbes`, `probeRays`; DDGI, Majercik et al. 2019)
+are in. A grid of up to `giProbes` probes covers where the scene's triangles
+are (1st–99th percentile of triangle centres, so a huge ground plane does not
+stretch it). Every frame each probe traces `probeRays` rays (spherical
+Fibonacci, randomly rotated) and the `probes` pass blends them into two
+octahedral atlases with a 0.97 hysteresis: irradiance (8×8 texels per probe)
+and hit-distance moments (16×16) for a Chebyshev visibility test that stops
+leaks through walls. Probes hold indirect light only (no sun disk, no
+emission seen directly), and a ray's bounce light comes from last frame's
+probes, so they converge to all bounces. Probes with over 25% back-face hits
+are inside geometry and are skipped.
+
+A camera path that reaches `maxBounces` takes its direct light in full (no
+MIS share left for BSDF sampling) and its indirect light from the probes,
+instead of ending dark. With probes on, glass and smooth mirrors do not use up
+bounces (up to 4), so light behind glass and sharp reflections are still
+traced. Presets: Low 1 bounce + 2048 probes × 64 rays, Medium 2 bounces + 4096
+× 64, High 4 bounces + 4096 × 128, Ultra pure path tracing (no probes). In
+Sponza this matches the previous presets' error against a converged
+reference at the same or lower cost (Low −27% trace time).
+
+Next: probes that follow the camera in large worlds (scrolling or cascaded
+volumes), probe relocation out of walls, screen-space AO and reflections for
+Low, and updating only part of the probes per frame on slow GPUs.
+`RenderStats.gpuPassMs` (GPU timestamps per pass) measures each step.
 
 ## Scalability levers (fast to slow GPUs)
 
@@ -183,7 +204,7 @@ timestamps per pass) measures each step.
 | `maxSamples`             | RenderSettings                       | Stops work once converged            |
 | `maxPixelRatio`          | RenderSettings                       | Caps the HiDPI backing store         |
 | `primaryVisibility`      | RenderSettings                       | Raster first hit: saves 2 rays/pixel |
-| *(planned)* hybrid tiers | probes + traced shadows/bounce       | Far cheaper than full path tracing   |
+| `giProbes` / `probeRays` | RenderSettings                       | Bounce light from probes: fewer bounces |
 | `denoiseIterations`      | RenderSettings                       | Clean image from few samples         |
 | `temporalMaxHistory`     | RenderSettings                       | Smoothness vs lag while moving       |
 | *(planned)* dynamic res  | controller targets a frame time      | Holds the frame rate on weak GPUs    |

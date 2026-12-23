@@ -254,11 +254,38 @@ How to use this file:
     one per pixel, so the raster view can be drawn through it. It converges to
     the same image. Depth of field still traces its lens samples.
   - Examples: a *Raster primary* checkbox.
+- **Irradiance probes** (`RenderSettings.giProbes`, `probeRays`): the second
+  step towards the hybrid renderer. A grid of probes over the scene traces a
+  few rays each per frame and remembers the bounce light around it
+  (DDGI-style: octahedral irradiance and visibility atlases, so light does not
+  leak through walls). Paths that reach `maxBounces` take their remaining
+  light from the probes instead of going dark, and with probes on, glass and
+  smooth mirrors no longer use up bounces. Examples: a *GI probes* slider.
+  - The probe grid covers where the triangles are, so a huge ground plane
+    does not spread the probes out.
+  - Probes adapt to lighting changes over about 30 frames.
 - **GPU timings per pass**: `RenderStats.gpuPassMs` (milliseconds per pass
   label, from timestamp queries) and `gpuFrameMs`, when the device supports
   `timestamp-query`. The examples show the GPU time and the costliest passes.
 
 ### Changed
+
+- **Lens flare comes only from light sources seen directly**: the sun, the
+  sky and emissive surfaces the camera sees, not their reflections in mirrors
+  or through glass. The path tracer writes that light into its own buffer
+  (`directLight`, pre-exposure, rgba32float) and the flare is built from it.
+  Sun glints on chrome and glass no longer set off flashy ghosts (flare
+  energy in the Materials example: 0.073 → 0); looking at the sun flares as
+  before (87% of the old energy, the rest came from bright reflections).
+
+- **Quality presets use the probes (BREAKING for the look of Low/Medium/High).**
+  Low traces 1 bounce + 2048 probes, Medium 2 bounces + 4096, High 4 bounces
+  + 4096; Ultra stays pure path tracing. In Sponza the error against a
+  converged reference is unchanged at every preset, and Low's tracing is 27%
+  cheaper (Medium 11%). Interiors on Low are now lit by bounce light rather
+  than by the short paths running out.
+- The light tracer follows photons through at least 6 vertices whatever
+  `maxBounces` is, so Low keeps its caustics.
 
 - **Auto exposure meters the image**, like a camera or the eye, instead of
   only the incident sun and sky light. A luminance histogram of the rendered

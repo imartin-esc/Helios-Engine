@@ -7,6 +7,13 @@ import { BLUE_NOISE_SIZE } from '../render/blueNoise.ts';
 import { volumesStructWGSL, cloudsWGSL, fogWGSL } from './volumes.wgsl.ts';
 
 export const PATHTRACE_WORKGROUP = 8;
+/** Probe atlas tiles: interior texels per side (irradiance, distance moments), plus a 1-texel border. */
+export const PROBE_IRRADIANCE_TEXELS = 8;
+export const PROBE_DISTANCE_TEXELS = 16;
+/** Most rays a probe traces per frame (one workgroup caches them all). */
+export const PROBE_MAX_RAYS = 256;
+/** Bytes of the ProbeGrid uniform (render/ProbeVolume.ts writes it). */
+export const PROBE_UNIFORM_SIZE = 112;
 export const LIGHTTRACE_WORKGROUP = 64;
 /** Fixed-point scale of the caustic splat buffer (atomic u32, stochastic rounding). */
 export const CAUSTIC_SCALE = 4096;
@@ -69,6 +76,24 @@ ${commonWGSL}
 // pixel, at pixel centres and at this frame's anti-aliasing offset.
 @group(0) @binding(16) var visibilityCentre: texture_2d<u32>;
 @group(0) @binding(17) var visibilityJittered: texture_2d<u32>;
+
+// Irradiance probe volume (ProbeGrid in common.wgsl.ts; "probe volume" below).
+@group(0) @binding(18) var<uniform> probes: ProbeGrid;
+// Atlases read here: this frame's in the camera pass, last frame's while updating.
+@group(0) @binding(19) var probeIrradianceTex: texture_2d<f32>;
+@group(0) @binding(20) var probeDistanceTex: texture_2d<f32>;
+@group(0) @binding(21) var probeSampler: sampler;
+@group(0) @binding(22) var<storage, read_write> probeRays: array<vec4f>;
+@group(0) @binding(23) var probeIrradianceOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(24) var probeDistanceOut: texture_storage_2d<rgba16float, write>;
+// Light the camera sees straight from a source this frame: the sky, the sun
+// and emitters hit by the camera ray itself, not by reflection or refraction
+// (pre-exposure). The lens flare is made from this alone, so glints in mirrors
+// and glass do not flare. rgba32float: the sun is brighter than f16 allows.
+@group(0) @binding(25) var directLightOut: texture_storage_2d<rgba32float, write>;
+var<private> directSeen: vec3f;
+/** Next-event estimation takes all the direct light (no MIS share left for BSDF sampling): set where a path ends. */
+var<private> nextEventOnly: bool = false;
 
 // ------------------------------------------------------------- random numbers
 // The first frame.blueNoiseDims random numbers of each camera sample come from
@@ -430,7 +455,7 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
         let pdfLight = light.pmf * dist2 / (light.area * cosL);
         if (!traceOccluded(origin, wi, dist * (1.0 - 1e-4))) {
           let Le = triangleEmission(tri, b1, su - b1);
-          let w = powerHeuristic(pdfLight, e.pdf);
+          let w = select(powerHeuristic(pdfLight, e.pdf), 1.0, nextEventOnly);
           L += Le * e.f * (abs(Lloc.z) * w * fogTransmittance(origin, wi, dist) / pdfLight);
         }
       }
@@ -447,7 +472,7 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
       let origin = offsetRay(s.p, select(-s.ng, s.ng, front));
       if (e.pdf > 0.0 && !traceOccluded(origin, wi, FAR)) {
         let pdfSun = sunPdf();
-        let w = powerHeuristic(pdfSun, e.pdf);
+        let w = select(powerHeuristic(pdfSun, e.pdf), 1.0, nextEventOnly);
         L += frame.sunRadiance * e.f * (abs(Lloc.z) * w * sunVolumeTransmittance(origin, wi) / pdfSun);
       }
     }
@@ -556,7 +581,9 @@ fn tracePath(roIn: vec3f, rdIn: vec3f, firstVis: u32) -> vec3f {
   var coneWidth = 0.0;
   var coneSpread = pixelSpread();
 
-  for (var bounce = 0u; bounce < frame.maxBounces; bounce++) {
+  // With probes, smooth mirrors and glass do not use up bounces (up to 4 of them).
+  var extra = 0u;
+  for (var bounce = 0u; bounce < frame.maxBounces + extra; bounce++) {
     var hit: Hit;
     if (bounce == 0u) { hit = primaryHit(firstVis, ro, rd); } else { hit = traceClosest(ro, rd, FAR); }
 
@@ -610,6 +637,7 @@ fn tracePath(roIn: vec3f, rdIn: vec3f, firstVis: u32) -> vec3f {
       }
       // Rough vertices before the one this ray left from.
       radiance += clampIndirect(throughput * env, roughVertices > select(1u, 0u, lastDelta));
+      if (bounce == 0u) { directSeen = env; }
       break;
     }
 
@@ -626,6 +654,7 @@ fn tracePath(roIn: vec3f, rdIn: vec3f, firstVis: u32) -> vec3f {
         w = powerHeuristic(lastPdf, pdfLight);
       }
       radiance += clampIndirect(throughput * mat.emission.rgb * w, roughVertices > select(1u, 0u, lastDelta));
+      if (bounce == 0u) { directSeen = mat.emission.rgb; }
     }
 
     let basis = basisFromNormal(s.ns);
@@ -633,8 +662,17 @@ fn tracePath(roIn: vec3f, rdIn: vec3f, firstVis: u32) -> vec3f {
     let V = toLocal * (-rd);
 
     let transmissionProb = mat.params.z * (1.0 - mat.params.x);
+    if (probes.enabled != 0u && extra < 4u && smoothVertex(mat)) { extra++; }
     var bs: BsdfSample;
-    if (transmissionProb > 0.0 && rand() < transmissionProb) {
+    if (probes.enabled != 0u && bounce + 1u >= frame.maxBounces + extra && transmissionProb < 0.5) {
+      // Last bounce: direct light in full, then the probes' bounce light, instead of
+      // continuing a path that would end in black.
+      nextEventOnly = true;
+      radiance += clampIndirect(throughput * sampleDirect(s, mat, V, toLocal, false, 0.0), roughVertices > 0u);
+      nextEventOnly = false;
+      radiance += clampIndirect(throughput * probeTerm(s, mat, -rd), true);
+      break;
+    } else if (transmissionProb > 0.0 && rand() < transmissionProb) {
       var ior = mat.params.w;
       if (mat.emission.w > 0.0) {
         if (lambda == 0.0) {
@@ -932,6 +970,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     select(TRACE_PRIMARY, textureLoad(visibilityCentre, gid.xy, 0).x, frame.rasterPrimary != 0u));
 
   var sum = vec3f(0.0);
+  var direct = vec3f(0.0);
   let wavelengthSeed = pcgHash(pixel * 0x2c9277b5u + 17u);
   for (var sIdx = 0u; sIdx < frame.spp; sIdx++) {
     let n = frame.frameIndex * frame.spp + sIdx;
@@ -963,12 +1002,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       ro = ro + frame.camRight * lens.x + frame.camUp * lens.y;
       rd = normalize(focusPoint - ro);
     }
+    directSeen = vec3f(0.0);
     var c = tracePath(ro, rd, firstVis);
+    if (all(directSeen == directSeen)) { direct += directSeen; }
     // Guard against NaN/Inf from degenerate geometry.
     if (!(c.x == c.x && c.y == c.y && c.z == c.z) || maxComponent(c) > 1e20) { c = vec3f(0.0); }
     sum += c;
   }
 
+  textureStore(directLightOut, gid.xy, vec4f(direct / f32(frame.spp), 1.0));
   var radiance = sum / f32(frame.spp);
   if (frame.photonCount > 0u) {
     let c = vec3f(
@@ -978,6 +1020,289 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     radiance += c / CAUSTIC_SCALE;
   }
   current[pixel] = vec4f(radiance, f32(frame.spp));
+}
+
+// ------------------------------------------------------------- probe volume
+// Irradiance probes on a regular grid over the scene (DDGI, Majercik et al.
+// 2019). Each frame every probe traces probes.rays rays (spherical Fibonacci,
+// randomly rotated per frame); probeIrradianceUpdate / probeDistanceUpdate
+// blend them into two octahedral atlases (irradiance, and the mean and mean
+// square of hit distance for visibility). Paths that reach the bounce limit
+// end in the probes instead of going dark (see tracePath), which lets the
+// cheaper presets trace one or two bounces and still light interiors.
+//
+// The probes hold indirect light only: rays that miss see the sky without
+// the sun disk, and a ray's own hit emission is left out, because the
+// surface that reads the probes samples the sun and the emitters directly.
+// Bounce light at a probe ray's hit comes from last frame's probes, so the
+// probes converge to all bounces over time.
+
+/** Interior texels per probe tile (each tile has a 1-texel border for bilinear filtering). */
+const PROBE_IRR_N: u32 = ${PROBE_IRRADIANCE_TEXELS}u;
+const PROBE_DIST_N: u32 = ${PROBE_DISTANCE_TEXELS}u;
+
+fn probeCount() -> u32 { return probes.counts.x * probes.counts.y * probes.counts.z; }
+
+fn probeCoord(i: u32) -> vec3u {
+  let c = probes.counts;
+  return vec3u(i % c.x, (i / c.x) % c.y, i / (c.x * c.y));
+}
+
+fn probeIndex(c: vec3u) -> u32 {
+  return c.x + probes.counts.x * (c.y + probes.counts.y * c.z);
+}
+
+fn probePosition(c: vec3u) -> vec3f {
+  return probes.origin + vec3f(c) * probes.spacing;
+}
+
+fn signNotZero(v: vec2f) -> vec2f {
+  return select(vec2f(-1.0), vec2f(1.0), v >= vec2f(0.0));
+}
+
+/** Unit vector to the octahedral square [-1, 1]². */
+fn octEncode(n: vec3f) -> vec2f {
+  let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+  return select(p, (1.0 - abs(p.yx)) * signNotZero(p), n.z < 0.0);
+}
+
+fn octDecode(e: vec2f) -> vec3f {
+  var v = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+  if (v.z < 0.0) { v = vec3f((1.0 - abs(v.yx)) * signNotZero(v.xy), v.z); }
+  return normalize(v);
+}
+
+/** Top-left texel of probe i's tile in an atlas of n×n-texel interiors. */
+fn probeTile(i: u32, n: u32) -> vec2u {
+  return vec2u(i % probes.tileCols, i / probes.tileCols) * (n + 2u);
+}
+
+fn probeUV(i: u32, d: vec3f, n: u32, atlas: vec2u) -> vec2f {
+  let e = octEncode(d) * 0.5 + 0.5;
+  return (vec2f(probeTile(i, n)) + 1.0 + e * f32(n)) / vec2f(atlas);
+}
+
+/** Direction of ray r of a probe this frame. */
+fn probeRayDir(r: u32) -> vec3f {
+  let n = f32(probes.rays);
+  let i = f32(r);
+  let phi = TWO_PI * fract(i * 0.618033988749895);
+  let cosT = 1.0 - (2.0 * i + 1.0) / n;
+  let sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+  let d = vec3f(cos(phi) * sinT, sin(phi) * sinT, cosT);
+  return mat3x3f(probes.rot0.xyz, probes.rot1.xyz, probes.rot2.xyz) * d;
+}
+
+/**
+ * Irradiance / π (the cosine-weighted mean radiance) arriving at p around
+ * direction dir, from the 8 probes around p. n is the surface normal and wo
+ * the direction to the viewer: the lookup point is pushed off the surface
+ * along them, and each probe is weighted by whether it is on the lit side
+ * (wrap shading) and whether it can see the point (Chebyshev test on its
+ * distance moments), so light does not leak through walls.
+ */
+fn probeIrradiance(p: vec3f, n: vec3f, wo: vec3f, dir: vec3f) -> vec3f {
+  let sp = probes.spacing;
+  let biased = p + (n * 0.2 + wo * 0.8) * (0.3 * min(sp.x, min(sp.y, sp.z)));
+  let g = (biased - probes.origin) / sp;
+  let base = vec3u(clamp(vec3i(floor(g)), vec3i(0), vec3i(probes.counts) - 2));
+  let alpha = clamp(g - vec3f(base), vec3f(0.0), vec3f(1.0));
+  let irrSize = textureDimensions(probeIrradianceTex);
+  let distSize = textureDimensions(probeDistanceTex);
+  var sum = vec3f(0.0);
+  var wsum = 0.0;
+  for (var k = 0u; k < 8u; k++) {
+    let off = vec3u(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u);
+    let c = base + off;
+    let i = probeIndex(c);
+    let irr = textureSampleLevel(probeIrradianceTex, probeSampler, probeUV(i, dir, PROBE_IRR_N, irrSize), 0.0);
+    // Alpha: 1 = live probe, 0.5 = stuck inside geometry, 0 = not traced yet.
+    if (irr.a < 0.75) { continue; }
+    let pp = probePosition(c);
+    let tri = mix(1.0 - alpha, alpha, vec3f(off));
+    let toProbe = normalize(pp - p);
+    var w = (dot(toProbe, n) + 1.0) * 0.5;
+    w = w * w + 0.2;
+    let fromProbe = biased - pp;
+    let dist = max(length(fromProbe), 1e-4);
+    let m = textureSampleLevel(probeDistanceTex, probeSampler, probeUV(i, fromProbe / dist, PROBE_DIST_N, distSize), 0.0).xy;
+    if (dist > m.x) {
+      let variance = abs(m.y - m.x * m.x);
+      let d = dist - m.x;
+      let cheb = variance / (variance + d * d);
+      w *= max(0.05, cheb * cheb * cheb);
+    }
+    w = max(1e-6, w);
+    // Crush tiny weights further so that probes that cannot see the point fade out.
+    if (w < 0.2) { w *= w * w / 0.04; }
+    w *= tri.x * tri.y * tri.z;
+    sum += irr.rgb * w;
+    wsum += w;
+  }
+  return select(vec3f(0.0), sum / wsum, wsum > 1e-8);
+}
+
+/**
+ * Light the probes estimate leaving a surface towards wo, for a path that
+ * ends here: diffuse from the irradiance around the normal, and (roughly)
+ * glossy from the irradiance around the mirror direction.
+ */
+fn probeTerm(s: Surface, mat: Material, wo: vec3f) -> vec3f {
+  let metal = mat.params.x;
+  let trans = mat.params.z * (1.0 - metal);
+  let base = mat.baseColor.rgb;
+  let diffuse = base * ((1.0 - metal) * (1.0 - trans) * 0.96);
+  let f0 = mix(vec3f(0.04), base, metal);
+  var L = diffuse * probeIrradiance(s.p, s.ns, wo, s.ns);
+  L += f0 * probeIrradiance(s.p, s.ns, wo, reflect(-wo, s.ns));
+  return L * s.ao;
+}
+
+/**
+ * Glass (smooth or rough) or a smooth mirror: with probes on, paths go
+ * through such vertices without using up a bounce. Light behind glass has to
+ * be reached by tracing (the probes cannot see through it), and a mirror's
+ * sharp image is cheap to trace and impossible to fake with probes.
+ */
+fn smoothVertex(mat: Material) -> bool {
+  let metal = mat.params.x;
+  let transmissive = mat.params.z * (1.0 - metal) > 0.5;
+  return transmissive || (metal > 0.9 && mat.params.y <= PSR_MAX_ROUGHNESS);
+}
+
+@compute @workgroup_size(64)
+fn probeTrace(@builtin(global_invocation_id) gid: vec3u) {
+  let total = probeCount() * probes.rays;
+  if (gid.x >= total) { return; }
+  rngState = pcgHash(gid.x ^ pcgHash(frame.seed * 0x27d4eb2du + 0x165667b1u));
+  let probe = gid.x / probes.rays;
+  let ro = probePosition(probeCoord(probe));
+  let rd = probeRayDir(gid.x % probes.rays);
+  let hit = traceClosest(ro, rd, FAR);
+  if (hit.tri == NO_HIT) {
+    probeRays[gid.x] = vec4f(skyWithClouds(ro, rd, false).rgb, 1e27);
+    return;
+  }
+  let s = surfaceAt(hit, rd, hit.t * 0.02);
+  let mat = s.m;
+  // A back face: the probe is inside geometry (or behind a one-sided wall).
+  // Its short negative distance makes the visibility test distrust this probe.
+  if (!s.frontFace && mat.params.z * (1.0 - mat.params.x) <= 0.5) {
+    probeRays[gid.x] = vec4f(0.0, 0.0, 0.0, -0.2 * hit.t);
+    return;
+  }
+  let basis = basisFromNormal(s.ns);
+  let toLocal = transpose(basis);
+  nextEventOnly = true;
+  var L = sampleDirect(s, mat, toLocal * (-rd), toLocal, false, 0.0);
+  nextEventOnly = false;
+  L += probeTerm(s, mat, -rd);
+  probeRays[gid.x] = vec4f(clampIndirect(L, true), hit.t);
+}
+
+var<workgroup> probeRayCache: array<vec4f, ${PROBE_MAX_RAYS}>;
+var<workgroup> probeTexels: array<vec4f, 256>;
+
+/** Interior texel (1-based) that a tile texel (0 .. n+1) shows; the border repeats the octahedral neighbours. */
+fn probeBorderSource(b: vec2u, n: u32) -> vec2u {
+  let e = n + 1u;
+  let cx = b.x == 0u || b.x == e;
+  let cy = b.y == 0u || b.y == e;
+  if (cx && cy) { return vec2u(select(n, 1u, b.x == e), select(n, 1u, b.y == e)); }
+  if (cy) { return vec2u(e - b.x, select(n, 1u, b.y == 0u)); }
+  if (cx) { return vec2u(select(n, 1u, b.x == 0u), e - b.y); }
+  return b;
+}
+
+fn loadProbeRays(probe: u32, li: u32) {
+  for (var r = li; r < probes.rays; r += 256u) { probeRayCache[r] = probeRays[probe * probes.rays + r]; }
+  workgroupBarrier();
+}
+
+/** Hysteresis for one texel: none for a fresh probe, less after a large change (lights switched, sun moved fast). */
+fn probeHysteresis(prev: f32, next: f32, fresh: bool) -> f32 {
+  if (fresh) { return 0.0; }
+  let change = abs(next - prev) / max(max(next, prev), 1e-4);
+  return select(probes.hysteresis, min(probes.hysteresis, 0.85), change > 0.5);
+}
+
+@compute @workgroup_size(256)
+fn probeIrradianceUpdate(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let probe = wid.x;
+  loadProbeRays(probe, li);
+  let n = PROBE_IRR_N;
+  let tile = probeTile(probe, n);
+  if (li < n * n) {
+    let t = vec2u(li % n, li / n);
+    let dir = octDecode((vec2f(t) + 0.5) / f32(n) * 2.0 - 1.0);
+    var sum = vec3f(0.0);
+    var wsum = 0.0;
+    var backfaces = 0u;
+    for (var r = 0u; r < probes.rays; r++) {
+      let ray = probeRayCache[r];
+      if (ray.w < 0.0) { backfaces++; }
+      let w = max(0.0, dot(dir, probeRayDir(r)));
+      sum += ray.rgb * w;
+      wsum += w;
+    }
+    let value = sum / max(wsum, 1e-4);
+    let prev = textureLoad(probeIrradianceTex, tile + t + 1u, 0);
+    let h = probeHysteresis(luminance(prev.rgb), luminance(value), prev.a == 0.0 || probes.reset != 0u);
+    // More than a quarter of the rays hit back faces: the probe is inside geometry.
+    let live = f32(backfaces) < 0.25 * f32(probes.rays);
+    probeTexels[li] = vec4f(mix(value, prev.rgb, h), select(0.5, 1.0, live));
+  }
+  workgroupBarrier();
+  let size = n + 2u;
+  for (var k = li; k < size * size; k += 256u) {
+    let b = vec2u(k % size, k / size);
+    let src = probeBorderSource(b, n) - 1u;
+    textureStore(probeIrradianceOut, tile + b, probeTexels[src.y * n + src.x]);
+  }
+}
+
+@compute @workgroup_size(256)
+fn probeDistanceUpdate(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let probe = wid.x;
+  loadProbeRays(probe, li);
+  let n = PROBE_DIST_N;
+  let tile = probeTile(probe, n);
+  if (li < n * n) {
+    let t = vec2u(li % n, li / n);
+    let dir = octDecode((vec2f(t) + 0.5) / f32(n) * 2.0 - 1.0);
+    let prev = textureLoad(probeDistanceTex, tile + t + 1u, 0);
+    // A sharp lobe (cos^50) keeps visibility edges crisp; with few rays a
+    // texel may catch none in a frame, so a broad lobe backs it up.
+    var sum = vec2f(0.0);
+    var wsum = 0.0;
+    var broad = vec2f(0.0);
+    var bsum = 0.0;
+    for (var r = 0u; r < probes.rays; r++) {
+      let c = max(0.0, dot(dir, probeRayDir(r)));
+      let w = pow(c, 50.0);
+      let d = min(abs(probeRayCache[r].w), probes.maxDistance);
+      sum += vec2f(d, d * d) * w;
+      wsum += w;
+      broad += vec2f(d, d * d) * c;
+      bsum += c;
+    }
+    let fresh = prev.w == 0.0 || probes.reset != 0u;
+    if (wsum <= 1e-6 && fresh) { sum = broad; wsum = bsum; }
+    var value = prev.xy;
+    if (wsum > 1e-6) {
+      let next = sum / wsum;
+      let h = select(probes.hysteresis, 0.0, fresh);
+      value = mix(next, prev.xy, h);
+    }
+    probeTexels[li] = vec4f(value, 0.0, 1.0);
+  }
+  workgroupBarrier();
+  let size = n + 2u;
+  for (var k = li; k < size * size; k += 256u) {
+    let b = vec2u(k % size, k / size);
+    let src = probeBorderSource(b, n) - 1u;
+    textureStore(probeDistanceOut, tile + b, probeTexels[src.y * n + src.x]);
+  }
 }
 
 // ------------------------------------------------------------- light tracing
@@ -1108,7 +1433,9 @@ fn lightTrace(@builtin(global_invocation_id) gid: vec3u) {
 
   var lambda = 0.0;
   var bounces = 0u;
-  for (var b = 0u; b < frame.maxBounces; b++) {
+  // Photons only follow glass and mirror chains to the first diffuse surface,
+  // so they get a few vertices even when camera paths are kept short.
+  for (var b = 0u; b < max(frame.maxBounces, 6u); b++) {
     let hit = traceClosest(ro, rd, FAR);
     if (hit.tri == NO_HIT) { break; }
     // Fog: light scattered out of the beam is lost to the caustic (camera paths do not pick it up either).

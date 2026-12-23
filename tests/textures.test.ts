@@ -163,3 +163,40 @@ test('raster primary: the anti-aliasing points follow the tent filter', async ()
   assert.ok(Math.abs(m / (2 * n)) < 0.01, `mean ${m / (2 * n)}`);
   assert.ok(Math.abs(v / (2 * n) - 1 / 6) < 0.01, `variance ${v / (2 * n)}`);
 });
+
+test('probes: the grid fits the budget and covers the box', async () => {
+  const { fitProbeGrid } = await import('../packages/helios/src/render/ProbeVolume.ts');
+  const g = fitProbeGrid([-15, 0, -7], [15, 13, 7], 4096);
+  const n = g.counts[0] * g.counts[1] * g.counts[2];
+  assert.ok(n <= 4096 && n > 2000, `${n} probes`);
+  for (let a = 0; a < 3; a++) {
+    assert.ok(g.counts[a] >= 2);
+    assert.ok(g.origin[a] <= [-15, 0, -7][a] + 1e-6 && g.origin[a] + g.spacing[a] * (g.counts[a] - 1) >= [15, 13, 7][a] - 1e-6);
+  }
+  // Roughly cubic cells.
+  assert.ok(Math.max(...g.spacing) / Math.min(...g.spacing) < 1.5, g.spacing.join(','));
+  // A flat box still gets two layers, centred on it.
+  const flat = fitProbeGrid([0, 2, 0], [10, 2, 10], 512);
+  assert.equal(flat.counts[1], 2);
+  assert.ok(Math.abs(flat.origin[1] + flat.spacing[1] / 2 - 2) < 1e-6);
+});
+
+test('probes: a huge ground plane does not stretch the probe box', async () => {
+  const { probeBounds } = await import('../packages/helios/src/render/ProbeVolume.ts');
+  const STRIDE = 28;
+  const tris: number[][] = [];
+  // 1000 small triangles in a 2×2×2 model...
+  for (let i = 0; i < 1000; i++) {
+    const x = (i % 10) / 5 - 1, y = Math.floor(i / 100) / 5, z = (Math.floor(i / 10) % 10) / 5 - 1;
+    tris.push([x, y, z, x + 0.1, y, z, x, y + 0.1, z]);
+  }
+  // ...on a 400 m ground plane (2 triangles).
+  tris.push([-200, 0, -200, 200, 0, -200, 200, 0, 200], [-200, 0, -200, 200, 0, 200, -200, 0, 200]);
+  const data = new Float32Array(tris.length * STRIDE);
+  tris.forEach((t, i) => { for (let v = 0; v < 3; v++) data.set(t.slice(v * 3, v * 3 + 3), i * STRIDE + v * 4); });
+  const b = probeBounds(data, tris.length, STRIDE);
+  for (const a of [0, 2]) {
+    assert.ok(b[a] > -3 && b[a + 3] < 3, `axis ${a}: ${b[a]} .. ${b[a + 3]}`);
+    assert.ok(b[a] <= -1 && b[a + 3] >= 0.8, `covers the model: ${b[a]} .. ${b[a + 3]}`);
+  }
+});

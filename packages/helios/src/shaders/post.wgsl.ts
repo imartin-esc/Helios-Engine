@@ -15,7 +15,9 @@
  *     compose by multiplying, so a fine pass followed by a coarse one covers
  *     the whole ray seamlessly (~1000 effective taps, no noise, no stamping).
  *   - Lens flare: ghosts and a halo (Chapman, "Pseudo lens flare", 2013).
- *     Light far brighter than average is blurred down to 1/8 resolution, then
+ *     Only light seen straight from a source (the sun, sky and emitters, not
+ *     their reflections in mirrors or glass) can flare: the path tracer
+ *     writes it separately. Light far brighter than average is blurred down to 1/8 resolution, then
  *     sampled along the line through the image centre: reflections between
  *     lens elements form tinted, mirrored images of bright sources there.
  */
@@ -48,6 +50,7 @@ struct PostParams {
 @group(0) @binding(5) var dst: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var addTex: texture_2d<f32>;
 @group(0) @binding(7) var add2Tex: texture_2d<f32>;
+@group(0) @binding(8) var directTex: texture_2d<f32>;   // unfilterable rgba32float, read with textureLoad
 
 const WG: u32 = ${POST_WORKGROUP}u;
 const HALF_MAX: f32 = 60000.0;
@@ -148,7 +151,10 @@ fn flareSource(@builtin(global_invocation_id) id: vec3u) {
   var sum = vec3f(0.0);
   for (var k = 0u; k < 4u; k++) {
     let p = min(id.xy * 2u + vec2u(k & 1u, k >> 1u), params.srcSize - 1u);
-    let c = textureLoad(srcTex, p, 0).rgb;
+    // Source: light seen straight from the sun, sky and emitters (not via
+    // mirrors or glass), pre-exposure; see directLightOut in the path tracer.
+    let raw = textureLoad(directTex, p, 0).rgb * params.exposure;
+    let c = select(vec3f(0.0), min(raw, vec3f(HALF_MAX)), raw == raw);
     let l = luma(c);
     sum += c * (max(l - params.threshold, 0.0) / max(l, 1e-6));
   }

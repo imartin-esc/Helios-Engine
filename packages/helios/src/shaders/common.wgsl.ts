@@ -7,6 +7,8 @@
  *   - Material       -> scene/Material.ts (writeGPU)
  *   - Light          -> scene/Scene.ts (LIGHT_FLOATS)
  *   - Atmosphere     -> scene/Atmosphere.ts (writeGPU); defined in shaders/atmosphere.wgsl.ts
+ *   - ProbeGrid      -> render/ProbeVolume.ts (beginFrame; PROBE_UNIFORM_SIZE bytes)
+ *   - VisibilityUniforms -> render/passes/VisibilityPass.ts (encode); defined in shaders/visibility.wgsl.ts
  */
 export const commonWGSL = /* wgsl */ `
 const PI: f32 = 3.14159265358979;
@@ -61,6 +63,15 @@ struct Material {
   // Texture transform: uv' = (dot(uvRow0.xy, uv) + uvRow0.z, dot(uvRow1.xy, uv) + uvRow1.z)
   uvRow0: vec4f,
   uvRow1: vec4f,
+}
+
+// Irradiance probe grid (render/ProbeVolume.ts).
+struct ProbeGrid {
+  origin: vec3f,  rays: u32,
+  spacing: vec3f, hysteresis: f32,
+  counts: vec3u,  enabled: u32,
+  rot0: vec4f, rot1: vec4f, rot2: vec4f,   // this frame's random rotation of the ray set (columns)
+  maxDistance: f32, tileCols: u32, reset: u32, pad0: u32,
 }
 
 struct Light {

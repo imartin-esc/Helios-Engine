@@ -8,6 +8,8 @@ import { createComputePipeline, bufferKey } from '../gpuUtil.ts';
 import { TextureArrayBuilder, type TextureArray } from '../TextureArray.ts';
 import type { Texture } from '../../scene/Texture.ts';
 import { VisibilityPass } from './VisibilityPass.ts';
+import { ProbeVolume, probeBounds } from '../ProbeVolume.ts';
+import { TRIANGLE_FLOATS } from '../../scene/Scene.ts';
 import { blueNoiseTexels, BLUE_NOISE_SIZE, BLUE_NOISE_CHANNELS } from '../blueNoise.ts';
 
 const UNIFORM_SIZE = 224;
@@ -42,6 +44,13 @@ export class PathTracePass {
   readonly device: GPUDevice;
   private pipeline: GPUComputePipeline | null = null;
   private lightPipeline: GPUComputePipeline | null = null;
+  private probeTracePipeline: GPUComputePipeline | null = null;
+  private probeIrradiancePipeline: GPUComputePipeline | null = null;
+  private probeDistancePipeline: GPUComputePipeline | null = null;
+  private readonly probes: ProbeVolume;
+  private volumeEntries: GPUBindGroupEntry[] = [];
+  /** Scene bounds (min xyz, max xyz) from the BVH root, for fitting the probe grid. */
+  private sceneBounds: Float32Array | null = null;
   private readonly uniformBuffer: GPUBuffer;
   private readonly uniformData = new ArrayBuffer(UNIFORM_SIZE);
   private readonly f32 = new Float32Array(this.uniformData);
@@ -64,6 +73,12 @@ export class PathTracePass {
   private readonly blueNoise: GPUTexture;
   private readonly blueNoiseView: GPUTextureView;
   private readonly visibility: VisibilityPass;
+  private direct: GPUTexture | null = null;
+  private directView: GPUTextureView | null = null;
+  /** Light the camera saw straight from a source last frame (pre-exposure, rgba32float, render size): the lens flare's input. */
+  get directLight(): GPUTexture | null {
+    return this.direct;
+  }
   /** This frame's anti-aliasing point for the raster view (pixels, 0.5 = centre). */
   private jitter: [number, number] = [0.5, 0.5];
 
@@ -94,12 +109,16 @@ export class PathTracePass {
     );
     this.blueNoiseView = this.blueNoise.createView();
     this.visibility = new VisibilityPass(device);
+    this.probes = new ProbeVolume(device);
   }
 
   async init(): Promise<void> {
-    [this.pipeline, this.lightPipeline] = await Promise.all([
+    [this.pipeline, this.lightPipeline, this.probeTracePipeline, this.probeIrradiancePipeline, this.probeDistancePipeline] = await Promise.all([
       createComputePipeline(this.device, 'pathtrace', pathtraceWGSL, 'main'),
       createComputePipeline(this.device, 'lighttrace', pathtraceWGSL, 'lightTrace'),
+      createComputePipeline(this.device, 'probe-trace', pathtraceWGSL, 'probeTrace'),
+      createComputePipeline(this.device, 'probe-irradiance', pathtraceWGSL, 'probeIrradianceUpdate'),
+      createComputePipeline(this.device, 'probe-distance', pathtraceWGSL, 'probeDistanceUpdate'),
       this.textureBuilder.init(),
       this.visibility.init(),
     ]);
@@ -165,6 +184,7 @@ export class PathTracePass {
     this.lightBuffer = b.lights;
     this.casterBuffer = b.casters;
     this.casterData = scene.casters;
+    this.sceneBounds = scene.triangleCount > 0 ? probeBounds(scene.triangles, scene.triangleCount, TRIANGLE_FLOATS) : null;
     this.lightPower = scene.lightPower;
     this.uploadMaterials(scene.materials);
     this.triangleCount = scene.triangleCount;
@@ -196,7 +216,7 @@ export class PathTracePass {
       { binding: 3, resource: { buffer: this.materialBuffer! } },
       { binding: 4, resource: { buffer: this.lightBuffer! } },
     ];
-    const volumeEntries: GPUBindGroupEntry[] = [
+    const volumeEntries: GPUBindGroupEntry[] = this.volumeEntries = [
       { binding: 10, resource: { buffer: f.volumes.uniforms } },
       { binding: 11, resource: f.volumes.noise },
       { binding: 12, resource: f.volumes.sampler },
@@ -205,6 +225,9 @@ export class PathTracePass {
       { binding: 15, resource: this.blueNoiseView },
     ];
     if (this.bindGroups.size > 16) this.bindGroups.clear();
+
+    // 0. Probe volume: trace and update the irradiance probes (read by the camera pass).
+    this.encodeProbes(encoder, f, shared);
 
     // 1. Light tracing: splat caustics into fb.caustic.
     encoder.clearBuffer(fb.caustic);
@@ -227,7 +250,16 @@ export class PathTracePass {
     }
 
     // 2. Camera paths (+ G-buffer); adds the caustic splats into 'current'.
-    const key = 'camera|' + bufferKey(fb.current, fb.gbufferCurrent, fb.caustic, f.skyView) + '|' + this.visibility.generation;
+    if (!this.direct || this.direct.width !== fb.width || this.direct.height !== fb.height) {
+      this.direct?.destroy();
+      this.direct = this.device.createTexture({
+        label: `direct-light-${fb.width}x${fb.height}`, size: [fb.width, fb.height], format: 'rgba32float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.directView = this.direct.createView();
+    }
+    const pr = this.probes;
+    const key = 'camera|' + bufferKey(fb.current, fb.gbufferCurrent, fb.caustic, f.skyView) + `|${this.visibility.generation}|${pr.generation}|${pr.parity}|${this.direct.label}`;
     let bg = this.bindGroups.get(key);
     if (!bg) {
       bg = this.device.createBindGroup({
@@ -242,6 +274,8 @@ export class PathTracePass {
           ...volumeEntries,
           { binding: 16, resource: this.visibility.centre!.view },
           { binding: 17, resource: this.visibility.jittered!.view },
+          ...this.probeEntries(pr.parity),
+          { binding: 25, resource: this.directView! },
         ],
       });
       this.bindGroups.set(key, bg);
@@ -250,6 +284,62 @@ export class PathTracePass {
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bg);
     pass.dispatchWorkgroups(Math.ceil(fb.width / PATHTRACE_WORKGROUP), Math.ceil(fb.height / PATHTRACE_WORKGROUP));
+    pass.end();
+  }
+
+  /** Probe uniforms, atlas (this frame's or last frame's) and sampler. */
+  private probeEntries(atlas: number): GPUBindGroupEntry[] {
+    const pr = this.probes;
+    return [
+      { binding: 18, resource: { buffer: pr.uniforms } },
+      { binding: 19, resource: pr.irradianceViews[atlas] },
+      { binding: 20, resource: pr.distanceViews[atlas] },
+      { binding: 21, resource: pr.sampler },
+    ];
+  }
+
+  private encodeProbes(encoder: GPUCommandEncoder, f: PathTraceFrame, shared: GPUBindGroupEntry[]): void {
+    const pr = this.probes;
+    const s = f.settings;
+    pr.configure(this.sceneBounds, Math.max(0, s.giProbes | 0), s.probeRays);
+    pr.beginFrame();
+    if (!pr.enabled) return;
+    const cur = pr.parity, prev = cur ^ 1;
+    const key = `probes|${bufferKey(f.skyView)}|${pr.generation}|${cur}`;
+    let groups = this.bindGroups.get(key) as unknown as GPUBindGroup[] | undefined;
+    if (!groups) {
+      groups = [
+        this.device.createBindGroup({
+          label: 'probe-trace-bg', layout: this.probeTracePipeline!.getBindGroupLayout(0),
+          entries: [...shared, { binding: 9, resource: { buffer: f.skyView } }, ...this.volumeEntries, ...this.probeEntries(prev), { binding: 22, resource: { buffer: pr.rays! } }],
+        }),
+        this.device.createBindGroup({
+          label: 'probe-irradiance-bg', layout: this.probeIrradiancePipeline!.getBindGroupLayout(0),
+          entries: [
+            { binding: 18, resource: { buffer: pr.uniforms } }, { binding: 19, resource: pr.irradianceViews[prev] },
+            { binding: 22, resource: { buffer: pr.rays! } }, { binding: 23, resource: pr.irradianceViews[cur] },
+          ],
+        }),
+        this.device.createBindGroup({
+          label: 'probe-distance-bg', layout: this.probeDistancePipeline!.getBindGroupLayout(0),
+          entries: [
+            { binding: 18, resource: { buffer: pr.uniforms } }, { binding: 20, resource: pr.distanceViews[prev] },
+            { binding: 22, resource: { buffer: pr.rays! } }, { binding: 24, resource: pr.distanceViews[cur] },
+          ],
+        }),
+      ];
+      this.bindGroups.set(key, groups as unknown as GPUBindGroup);
+    }
+    const pass = encoder.beginComputePass({ label: 'probes' });
+    pass.setPipeline(this.probeTracePipeline!);
+    pass.setBindGroup(0, groups[0]);
+    pass.dispatchWorkgroups(Math.ceil((pr.count * pr.rayCount) / 64));
+    pass.setPipeline(this.probeIrradiancePipeline!);
+    pass.setBindGroup(0, groups[1]);
+    pass.dispatchWorkgroups(pr.count);
+    pass.setPipeline(this.probeDistancePipeline!);
+    pass.setBindGroup(0, groups[2]);
+    pass.dispatchWorkgroups(pr.count);
     pass.end();
   }
 
@@ -334,6 +424,8 @@ export class PathTracePass {
     this.textures.texture.destroy();
     this.blueNoise.destroy();
     this.visibility.destroy();
+    this.probes.destroy();
+    this.direct?.destroy();
   }
 }
 

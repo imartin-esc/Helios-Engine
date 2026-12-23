@@ -72,6 +72,18 @@ export interface RenderSettings {
    * the same image; depth of field always traces its lens samples.
    */
   primaryVisibility: PrimaryVisibility;
+  /**
+   * Irradiance probes (0 = off): at most this many probes on a grid over the
+   * scene, each tracing `probeRays` rays per frame and remembering the bounce
+   * light it sees. Paths that reach `maxBounces` take their remaining light
+   * from the probes instead of going dark, and smooth mirrors and glass stop
+   * counting as bounces, so a path can stop after one or two bounces and
+   * interiors still get their bounce light. Cheaper, smoother, slightly biased
+   * (probes blur and can leak at thin walls).
+   */
+  giProbes: number;
+  /** Rays each probe traces per frame (16–256). More = less flicker, slower. */
+  probeRays: number;
   /** Cap on device pixel ratio when sizing the canvas backing store. */
   maxPixelRatio: number;
 }
@@ -80,7 +92,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
   low: {
     resolutionScale: 0.5,
     samplesPerPixel: 1,
-    maxBounces: 3,
+    maxBounces: 1,
     russianRouletteDepth: 2,
     maxSamples: 256,
     fireflyClamp: 10,
@@ -95,12 +107,14 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     maxTextureSize: 512,
     blueNoise: true,
     primaryVisibility: 'raster',
+    giProbes: 2048,
+    probeRays: 64,
     maxPixelRatio: 1,
   },
   medium: {
     resolutionScale: 0.75,
     samplesPerPixel: 1,
-    maxBounces: 4,
+    maxBounces: 2,
     russianRouletteDepth: 3,
     maxSamples: 1024,
     fireflyClamp: 20,
@@ -115,12 +129,14 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     maxTextureSize: 1024,
     blueNoise: true,
     primaryVisibility: 'raster',
+    giProbes: 4096,
+    probeRays: 64,
     maxPixelRatio: 1,
   },
   high: {
     resolutionScale: 1,
     samplesPerPixel: 2,
-    maxBounces: 6,
+    maxBounces: 4,
     russianRouletteDepth: 3,
     maxSamples: 4096,
     fireflyClamp: 50,
@@ -135,6 +151,8 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     maxTextureSize: 1024,
     blueNoise: true,
     primaryVisibility: 'raster',
+    giProbes: 4096,
+    probeRays: 128,
     maxPixelRatio: 1.5,
   },
   ultra: {
@@ -157,6 +175,8 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     maxTextureSize: 2048,
     blueNoise: true,
     primaryVisibility: 'raster',
+    giProbes: 0,
+    probeRays: 128,
     maxPixelRatio: 2,
   },
 };
@@ -172,5 +192,5 @@ export function postSignature(s: RenderSettings): string {
 
 /** Settings that change the converged image (and therefore restart accumulation). */
 export function settingsSignature(s: RenderSettings): string {
-  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing, s.cloudSteps].join(',');
+  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing, s.cloudSteps, s.giProbes].join(',');
 }

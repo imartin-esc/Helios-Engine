@@ -317,6 +317,7 @@ export class Renderer {
       godRays: env.sunIntensity > 0 ? camera.godRays : 0,
       godRayLength: camera.godRayLength,
       lensFlare: camera.lensFlare,
+      directLight: this.pathTrace.directLight,
       sunDirection: env.sunDirection,
       ...basis,
       tanHalfFov: tanHalf,

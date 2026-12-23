@@ -127,6 +127,8 @@ const INFO = {
     'Loads a preset for all renderer settings below. Low suits integrated GPUs and laptops, High an RTX 4070-class GPU, Ultra is for reference-quality stills. You can still adjust any setting afterwards.',
   blueNoise:
     'Spread the random numbers of neighbouring pixels evenly (blue noise) instead of independently (white noise). Each frame has the same amount of noise, but finer grained, so it looks smoother and the denoiser cleans it up better, especially while moving. Turn it off to compare.',
+  giProbes:
+    'Irradiance probes: a grid of points around the scene that keep tracing rays and remember the light bouncing around them. Paths that reach Max bounces take the rest of their light from the probes instead of going dark, so Low and Medium trace only 1–2 bounces and rooms are still lit. Glass and mirrors do not use up bounces when probes are on. Off = pure path tracing (Ultra).',
   rasterPrimary:
     'Find the surface each pixel sees first with the GPU rasteriser instead of a traced ray, then trace the light from there (the first step towards the hybrid renderer). Same image, slightly faster; the GPU line below shows the time per pass. Turn it off to compare.',
   reproject:
@@ -278,6 +280,7 @@ function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement
     { label: 'Resolution scale', info: INFO.resolutionScale, min: 0.25, max: 2, step: 0.05, get: () => engine.settings.resolutionScale, set: (v) => (engine.settings.resolutionScale = v), fmt: (v) => `${Math.round(v * 100)}%` },
     { label: 'Samples / frame', info: INFO.spp, min: 1, max: 16, step: 1, get: () => engine.settings.samplesPerPixel, set: (v) => (engine.settings.samplesPerPixel = v) },
     { label: 'Max bounces', info: INFO.bounces, min: 1, max: 16, step: 1, get: () => engine.settings.maxBounces, set: (v) => (engine.settings.maxBounces = v) },
+    { label: 'GI probes', info: INFO.giProbes, min: 0, max: 8192, step: 1024, get: () => engine.settings.giProbes, set: (v) => (engine.settings.giProbes = v), fmt: (v) => (v ? String(v) : 'off') },
     { label: 'Denoiser iterations', info: INFO.denoiseIterations, min: 0, max: 5, step: 1, get: () => engine.settings.denoiseIterations, set: (v) => (engine.settings.denoiseIterations = v), fmt: (v) => (v ? String(v) : 'off') },
     { label: 'Denoiser strength', info: INFO.denoiseStrength, min: 0.5, max: 12, step: 0.5, get: () => engine.settings.denoiseStrength, set: (v) => (engine.settings.denoiseStrength = v) },
     { label: 'History while moving', info: INFO.history, min: 1, max: 256, step: 1, get: () => engine.settings.temporalMaxHistory, set: (v) => (engine.settings.temporalMaxHistory = v), fmt: (v) => `${v} spp` },
