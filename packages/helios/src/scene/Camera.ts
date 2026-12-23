@@ -14,8 +14,11 @@ export class Camera {
   /** Exposure in stops (EV offset). 0 = neutral. */
   exposure = 0;
   /**
-   * Meter the sun and sky and expose for them automatically (for day/night
-   * cycles). `exposure` is then added on top as compensation.
+   * Expose automatically, like the eye or a camera's meter: the image is
+   * metered (centre weighted, ignoring deep shadows and the sun or sky) and
+   * exposure adapts over a fraction of a second. Shaded interiors are
+   * brightened most of the way, so they still read as darker than daylight;
+   * night stays dark. `exposure` is then added on top as compensation.
    */
   autoExposure = false;
   /**

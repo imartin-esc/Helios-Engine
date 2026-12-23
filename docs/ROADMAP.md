@@ -33,5 +33,5 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - Analytic lights (point, spot, rect) alongside emissive meshes
 - Skinned/animated meshes with BVH refit
 - Clearcoat, sheen, anisotropy, subsurface (OpenPBR / glTF extensions)
-- Post stack: ~~bloom~~, ~~screen-space god rays~~, ~~lens flare~~ and ~~vignette~~ (done). Next: image-based auto exposure (today's meters the sun and sky), lens dirt, starburst, chromatic aberration
+- Post stack: ~~bloom~~, ~~screen-space god rays~~, ~~lens flare~~, ~~vignette~~ and ~~image-based auto exposure~~ (done). Next: local tone mapping (bright windows and dark rooms in one view), lens dirt, starburst, chromatic aberration
 - Wider device support: fallbacks that avoid optional features, plus mobile presets

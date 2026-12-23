@@ -27,6 +27,7 @@ export class PresentPass {
   private bindGroup: GPUBindGroup | null = null;
   private boundSource: GPUBuffer | null = null;
   private boundPost = -1;
+  private boundFlare: GPUTextureView | null = null;
   private readonly sampler: GPUSampler;
   private frame = 0;
 
@@ -67,7 +68,7 @@ export class PresentPass {
     fl[11] = Math.max(0, f.vignette);
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.data);
 
-    if (!this.bindGroup || this.boundSource !== source || this.boundPost !== f.post.generation) {
+    if (!this.bindGroup || this.boundSource !== source || this.boundPost !== f.post.generation || this.boundFlare !== f.post.flare) {
       this.bindGroup = this.device.createBindGroup({
         label: 'present-bg',
         layout: this.pipeline.getBindGroupLayout(0),
@@ -82,6 +83,7 @@ export class PresentPass {
       });
       this.boundSource = source;
       this.boundPost = f.post.generation;
+      this.boundFlare = f.post.flare;
     }
 
     const pass = encoder.beginRenderPass({

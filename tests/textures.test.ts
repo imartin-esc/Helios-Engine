@@ -109,3 +109,19 @@ test('textures: glTF TEXCOORD_0 becomes Geometry.uvs; textures need a browser', 
   assert.equal(r.materials[0].baseColorMap, null);
   assert.ok(r.warnings.some((w) => /outside the browser/.test(w)), r.warnings.join('; '));
 });
+
+test('auto exposure: the meter averages log luminance between percentiles', async () => {
+  const { meterHistogram, EXPOSURE_BINS, EXPOSURE_LOG_MIN, EXPOSURE_LOG_MAX } = await import('../packages/helios/src/render/passes/ExposurePass.ts');
+  const width = (EXPOSURE_LOG_MAX - EXPOSURE_LOG_MIN) / EXPOSURE_BINS;
+  const bin = (log2: number) => Math.floor((log2 - EXPOSURE_LOG_MIN) / width);
+  const centre = (b: number) => EXPOSURE_LOG_MIN + (b + 0.5) * width;
+  const h = new Uint32Array(EXPOSURE_BINS);
+  assert.equal(meterHistogram(h), null, 'empty image');
+  // A uniform image meters at its own brightness.
+  h[bin(-2)] = 1000;
+  assert.equal(meterHistogram(h), centre(bin(-2)));
+  // Deep shadows (below the 40th percentile) and a small blown-out sun (top 5%) are ignored.
+  h.fill(0);
+  h[bin(-10)] = 300; h[bin(-2)] = 670; h[bin(15)] = 30;
+  assert.ok(Math.abs(meterHistogram(h)! - centre(bin(-2))) < 1e-9);
+});

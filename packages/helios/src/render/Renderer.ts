@@ -8,6 +8,7 @@ import { TemporalPass, type ViewState } from './passes/TemporalPass.ts';
 import { DenoisePass } from './passes/DenoisePass.ts';
 import { PresentPass } from './passes/PresentPass.ts';
 import { PostPass } from './passes/PostPass.ts';
+import { ExposurePass, meterHistogram } from './passes/ExposurePass.ts';
 import { AtmospherePass } from './passes/AtmospherePass.ts';
 import type { Environment } from '../scene/Environment.ts';
 import { FrameBuffers } from './FrameBuffers.ts';
@@ -33,8 +34,21 @@ export interface RenderStats {
 
 /** Auto exposure never brightens more than this (EV), so night still looks like night. */
 const AUTO_EXPOSURE_MAX_EV = 4.5;
-/** Seconds for auto exposure to cover ~63% of a change. */
-const AUTO_EXPOSURE_TAU = 0.35;
+/** Seconds for auto exposure to cover ~63% of a change: quicker towards bright scenes than dark ones, like the eye. */
+const AUTO_EXPOSURE_TAU_DARKEN = 0.35;
+const AUTO_EXPOSURE_TAU_BRIGHTEN = 0.8;
+/**
+ * Metered (average log) luminance is exposed to this value. Calibrated so
+ * that sunlit outdoor scenes get the same exposure as the incident-light
+ * meter gives them (a white diffuse surface in full sun near 1.0).
+ */
+const AUTO_EXPOSURE_KEY = 0.35;
+/**
+ * How far exposure adapts from the daylight (incident sun + sky) exposure
+ * towards what is in view, 0–1. Below 1, like the eye: a dark interior is
+ * brightened a lot but still reads as darker than the daylight outside.
+ */
+const AUTO_EXPOSURE_ADAPTATION = 0.75;
 
 /**
  * Frame orchestration:
@@ -56,6 +70,7 @@ export class Renderer {
   private readonly denoise: DenoisePass;
   private readonly present: PresentPass;
   private readonly post: PostPass;
+  private readonly exposure: ExposurePass;
   private readonly atmosphere: AtmospherePass;
   private buffers: FrameBuffers | null = null;
 
@@ -89,13 +104,14 @@ export class Renderer {
     this.denoise = new DenoisePass(gpu.device);
     this.present = new PresentPass(gpu.device, gpu.format);
     this.post = new PostPass(gpu.device);
+    this.exposure = new ExposurePass(gpu.device);
     this.atmosphere = new AtmospherePass(gpu.device);
   }
 
   static async create(gpu: GPUContext, canvas: HTMLCanvasElement, quality: QualityPreset | RenderSettings = 'high'): Promise<Renderer> {
     const settings = typeof quality === 'string' ? presetSettings(quality) : { ...quality };
     const r = new Renderer(gpu, canvas, settings);
-    await Promise.all([r.pathTrace.init(), r.temporal.init(), r.denoise.init(), r.present.init(), r.post.init(), r.atmosphere.init()]);
+    await Promise.all([r.pathTrace.init(), r.temporal.init(), r.denoise.init(), r.present.init(), r.post.init(), r.atmosphere.init(), r.exposure.init()]);
     return r;
   }
 
@@ -278,6 +294,7 @@ export class Renderer {
       this.previousView = { position: [...camera.position], right, up, forward, tanHalfFov: tanHalf, aspect: rw / rh };
       this.cameraSignature = camSig;
     }
+    if (camera.autoExposure) this.exposure.encode(encoder, fb);
     const exposureEV = camera.exposure + (camera.autoExposure ? this.updateAutoExposure(env) : 0);
     const basis = camera.basis();
     const post = this.post.encode(encoder, fb, {
@@ -304,6 +321,7 @@ export class Renderer {
     });
     this.gpu.device.queue.submit([encoder.finish()]);
     this.atmosphere.afterSubmit();
+    this.exposure.afterSubmit();
     return !converged;
   }
 
@@ -328,7 +346,16 @@ export class Renderer {
     return sun + sky;
   }
 
-  /** Metered exposure: a white diffuse surface under the sun and sky maps to 1.0, smoothed over time. */
+  /**
+   * Auto exposure, like a camera's meter or the eye: the average log
+   * luminance of what is in view (centre weighted, between the 40th and 95th
+   * percentile, so deep shadows and the sun or sky do not dominate) is
+   * exposed to a fixed key. With a sun or sky, exposure adapts most of the
+   * way (AUTO_EXPOSURE_ADAPTATION) from the daylight exposure to that, so
+   * interiors brighten but stay darker than outdoors. Until the first
+   * measurement arrives, the incident sun and sky light alone is metered.
+   * Smoothed over time, adapting faster to brighter scenes than to darker ones.
+   */
   private updateAutoExposure(env: Environment): number {
     const now = performance.now();
     const dt = this.lastTime ? Math.min(0.25, (now - this.lastTime) / 1000) : 0;
@@ -336,9 +363,19 @@ export class Renderer {
     // Wait for the first sky measurement rather than flashing a wrong exposure.
     if (env.atmosphere && !this.atmosphere.irradianceValid) return this.autoEV ?? 0;
     const E = this.environmentIlluminance(env);
-    const target = Math.min(AUTO_EXPOSURE_MAX_EV, Math.max(-12, -Math.log2(Math.max(E, 1e-6) / Math.PI)));
+    const daylight = E > 1e-6 ? -Math.log2(E / Math.PI) : null;
+    const metered = this.exposure.latest ? meterHistogram(this.exposure.latest) : null;
+    const image = metered !== null ? Math.log2(AUTO_EXPOSURE_KEY) - metered : null;
+    let target: number;
+    if (image === null) target = daylight ?? 0;
+    else if (daylight === null) target = image;
+    else target = daylight + AUTO_EXPOSURE_ADAPTATION * (image - daylight);
+    target = Math.min(AUTO_EXPOSURE_MAX_EV, Math.max(-12, target));
     if (this.autoEV === null || !Number.isFinite(this.autoEV)) this.autoEV = target;
-    else this.autoEV += (target - this.autoEV) * (1 - Math.exp(-dt / AUTO_EXPOSURE_TAU));
+    else {
+      const tau = target > this.autoEV ? AUTO_EXPOSURE_TAU_BRIGHTEN : AUTO_EXPOSURE_TAU_DARKEN;
+      this.autoEV += (target - this.autoEV) * (1 - Math.exp(-dt / tau));
+    }
     return this.autoEV;
   }
 
@@ -369,6 +406,7 @@ export class Renderer {
     this.denoise.destroy();
     this.present.destroy();
     this.post.destroy();
+    this.exposure.destroy();
     this.atmosphere.destroy();
     this.buffers?.destroy();
     this.context.unconfigure();

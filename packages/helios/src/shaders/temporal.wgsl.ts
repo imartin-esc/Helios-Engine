@@ -61,6 +61,9 @@ fn fromYCoCg(c: vec3f) -> vec3f {
   return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
+/** Extra denoiser tolerance for pixels with short history (see filterOut below). */
+const SHORT_HISTORY_BOOST: f32 = 16.0;
+
 fn planeTolerance(depth: f32, refracted: bool) -> f32 {
   return (depth * params.pixelAngle * 4.0 + depth * 0.01) * select(1.0, 8.0, refracted);
 }
@@ -249,7 +252,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
     m1c /= cnt;
-    let sigma = sqrt(max(m2c / cnt - m1c * m1c, vec3f(0.0)));
+    var sigma = sqrt(max(m2c / cnt - m1c * m1c, vec3f(0.0)));
+    // Nine noisy samples underestimate the spread of heavy-tailed light (most
+    // indirect samples are dim, a few very bright): the box would sit too low
+    // and drag correct history down, so the image dimmed while moving and took
+    // many frames to recover. The pixel's own luminance moments, gathered over
+    // its whole history, see the rare bright samples: widen the luma range
+    // towards them. Only partly (0.3): at a moving shadow edge those moments
+    // also hold the change itself, and fully trusting them let shadows trail.
+    if (h1.z >= 4.0) {
+      sigma.x = max(sigma.x, 0.3 * sqrt(max(h1.y - h1.x * h1.x, 0.0)) * luminance(albedo));
+    }
     // Views via glass are noisy (one wavelength per sample with dispersion):
     // a wider box there, or the clip would chase the noise.
     let gamma = select(1.5, 2.5, refracted);
@@ -287,13 +300,22 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     variance = select(skyVariance(vec2i(gid.xy)), max(0.0, m2 - m1 * m1), frames >= 4.0);
   } else if (frames < 4.0) {
     variance = spatialVariance(vec2i(gid.xy), pos, n, mat, depth, refracted);
+  } else if (frames < 16.0) {
+    // A few frames' moments rarely include the rare bright samples of
+    // indirect light: take the 5x5 neighbourhood's estimate when it is larger.
+    variance = max(max(0.0, m2 - m1 * m1), spatialVariance(vec2i(gid.xy), pos, n, mat, depth, refracted));
   } else {
     variance = max(0.0, m2 - m1 * m1);
   }
 
   historyOut[i * 2u] = vec4f(color, samples);
   historyOut[i * 2u + 1u] = vec4f(m1, m2, frames, 0.0);
-  filterOut[i] = vec4f(color / albedo, variance / frames);
+  // Variance of the mean for the denoiser's edge-stopping. With few frames it
+  // is inflated: indirect light is heavy tailed (most samples dim, a few very
+  // bright), so a short-history estimate rarely includes the bright ones and
+  // the denoiser would reject them as edges, darkening the image until enough
+  // samples pile up. The boost fades as frames accumulate.
+  filterOut[i] = vec4f(color / albedo, variance / frames * (1.0 + SHORT_HISTORY_BOOST / frames));
   outputColor[i] = vec4f(color, 1.0);
 }
 `;

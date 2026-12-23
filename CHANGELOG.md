@@ -224,6 +224,15 @@ How to use this file:
 
 ### Changed
 
+- **Auto exposure meters the image**, like a camera or the eye, instead of
+  only the incident sun and sky light. A luminance histogram of the rendered
+  frame (centre weighted, between the 40th and 95th percentile, so deep
+  shadows and the sun or sky do not dominate) sets the exposure. With a sun
+  or sky, exposure adapts 75% of the way from the daylight exposure, so
+  interiors brighten but still read as darker than outdoors: Sponza's
+  arcades no longer need +4 EV by hand. Sunlit outdoor scenes keep their
+  exposure (within ±0.2 EV), and night is unchanged. Adapts faster to
+  brighter scenes than to darker ones.
 - **The sun is as bright as the real one.** `fireflyClamp` now caps only
   light that has bounced off a rough surface (where fireflies come from).
   The sun seen directly, its reflections in mirrors and glass, and its
@@ -234,6 +243,13 @@ How to use this file:
   (0.004654 rad) instead of 1.15°. Shadow edges are about 4× sharper and the
   disk is smaller and brighter; the light it casts is unchanged. Set it
   higher for softer shadows.
+- Lens flare is proportional to the energy of its light (brightness ×
+  area) instead of being clamped per pixel, which made a one-pixel glint on a
+  mirror flare almost as much as the sun. It is also steadied over a few
+  frames (a three-frame minimum of its source, then a short running
+  average), so the sun's tiny images in curved glass and chrome, which
+  sampling catches in some frames and not others, no longer make it flicker.
+  Frame-to-frame change in the sky example: 25% before, 1% now.
 - Triangles take 112 bytes on the GPU instead of 96, to hold texture
   coordinates. Materials take 112 bytes instead of 48.
 - Scenes whose GPU data exceeds 64 MB (roughly 600k triangles) upload in the
@@ -292,6 +308,19 @@ How to use this file:
 
 ### Fixed
 
+- **Indirect light no longer starts dark.** After the image restarted, the
+  denoiser rejected the rare bright samples that carry most bounce light (as
+  in Sponza's arcades) as if they were edges, so the image began about 30%
+  too dark and took ~30 frames to brighten. Pixels with short history now get
+  a more tolerant noise estimate (the 5×5 neighbourhood's, up to 16 frames,
+  plus a boost that fades with history): 91% of the converged brightness on
+  the first frame, 95% by the fourth.
+- **Indirect light no longer dims while moving.** The temporal history clamp
+  measured noise from only 3×3 pixels of the current frame, which made it
+  pull correct history down by ~14% while the camera or sun moved, then
+  recover slowly. Its brightness range now also uses each pixel's long-run
+  spread (in part, so shadows still do not trail): within 5% while moving.
+  Ghosting of moving shadows and highlights is unchanged.
 - Scenes of about a million triangles or more lost the GPU device ("Out of
   memory") in Firefox, because a few hundred MB were in flight to the GPU at
   once. They now upload in pieces (see Changed).

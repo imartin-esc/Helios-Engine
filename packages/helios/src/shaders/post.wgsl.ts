@@ -36,7 +36,7 @@ struct PostParams {
   tapOffset: f32,    // god rays: 0.5 on the fine pass (centred taps), 0 on the coarse one
   threshold: f32,    // lens flare: exposed luminance above which light flares
   aspect: f32,       // width / height
-  pad0: f32,
+  flareBlend: f32,   // lens flare: weight of this frame against the previous flare (temporal smoothing)
   pad1: f32,
 }
 
@@ -47,6 +47,7 @@ struct PostParams {
 @group(0) @binding(4) var samp: sampler;
 @group(0) @binding(5) var dst: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var addTex: texture_2d<f32>;
+@group(0) @binding(7) var add2Tex: texture_2d<f32>;
 
 const WG: u32 = ${POST_WORKGROUP}u;
 const HALF_MAX: f32 = 60000.0;
@@ -136,8 +137,11 @@ fn godRayMask(@builtin(global_invocation_id) id: vec3u) {
   textureStore(dst, id.xy, vec4f(sum * 0.25, 1.0));
 }
 
-// Lens-flare source at half resolution: light well above the image's
-// average, clamped like the god rays so the sun does not swamp everything.
+// Lens-flare source at half resolution: light above the threshold, at its
+// full brightness. Not clamped: a ghost's brightness is proportional to the
+// energy (radiance x area) of its light, so the sun's disk flares strongly
+// while a sub-pixel glint on a mirror barely does. (Clamping per pixel made a
+// one-pixel glint flare nearly as much as the sun, and flicker with its noise.)
 @compute @workgroup_size(WG, WG)
 fn flareSource(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= params.dstSize)) { return; }
@@ -146,9 +150,21 @@ fn flareSource(@builtin(global_invocation_id) id: vec3u) {
     let p = min(id.xy * 2u + vec2u(k & 1u, k >> 1u), params.srcSize - 1u);
     let c = textureLoad(srcTex, p, 0).rgb;
     let l = luma(c);
-    sum += c * (clamp(l - params.threshold, 0.0, params.maxLum) / max(l, 1e-6));
+    sum += c * (max(l - params.threshold, 0.0) / max(l, 1e-6));
   }
-  textureStore(dst, id.xy, vec4f(sum * 0.25, 1.0));
+  textureStore(dst, id.xy, vec4f(min(sum * 0.25, vec3f(HALF_MAX)), 1.0));
+}
+
+// Minimum of the blurred flare source over this and the two previous frames
+// (addTex, add2Tex): sparkles that last a frame or two (the sun's tiny image
+// through curved glass, caught by some frames' samples and not others) drop
+// out; steady light passes at full strength, two frames late.
+@compute @workgroup_size(WG, WG)
+fn flareSteady(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= params.dstSize)) { return; }
+  let now = textureLoad(srcTex, id.xy, 0).rgb;
+  let before = min(textureLoad(addTex, id.xy, 0).rgb, textureLoad(add2Tex, id.xy, 0).rgb);
+  textureStore(dst, id.xy, vec4f(select(now, min(now, before), params.flareBlend < 1.0), 1.0));
 }
 
 const GHOSTS: u32 = 6u;
@@ -178,7 +194,9 @@ fn ghostTint(i: u32) -> vec3f {
   }
 }
 
-// Ghosts and halo from the blurred source, at quarter resolution.
+// Ghosts and halo from the blurred source, at quarter resolution, blended with
+// the previous frame's flare (addTex): rare, very bright samples (the sun seen
+// through curved glass) would otherwise make the ghosts flicker.
 @compute @workgroup_size(WG, WG)
 fn lensFlare(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= params.dstSize)) { return; }
@@ -202,7 +220,8 @@ fn lensFlare(@builtin(global_invocation_id) id: vec3u) {
   if (len > 1e-6 && all(ho >= vec2f(0.0)) && all(ho <= vec2f(1.0))) {
     sum += chromaTap(ho, ca * 3.0) * (0.5 * pow(centreWeight(ho), 5.0));
   }
-  textureStore(dst, id.xy, vec4f(sum, 1.0));
+  let previous = textureLoad(addTex, id.xy, 0).rgb;
+  textureStore(dst, id.xy, vec4f(mix(previous, min(sum, vec3f(HALF_MAX)), params.flareBlend), 1.0));
 }
 
 // One cascade of the radial blur: a zoom towards the sun. Taps sit at

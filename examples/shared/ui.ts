@@ -122,7 +122,7 @@ const INFO = {
   pauseSun:
     'Stop or restart the sun (keyboard: P). While it is stopped the image keeps refining towards a clean, converged result, and you can still set the time with the Time of day slider.',
   autoExposure:
-    'Measure the sunlight and skylight and adjust exposure automatically, like your eyes or a camera. Off keeps a fixed exposure, so dusk and night go properly dark. The Exposure slider still applies on top.',
+    'Meter what is in view and adjust exposure automatically, like your eyes or a camera: shaded interiors brighten, though they still look darker than daylight. Off keeps a fixed exposure, so dusk and night go properly dark. The Exposure slider still applies on top.',
   quality:
     'Loads a preset for all renderer settings below. Low suits integrated GPUs and laptops, High an RTX 4070-class GPU, Ultra is for reference-quality stills. You can still adjust any setting afterwards.',
   reproject:
