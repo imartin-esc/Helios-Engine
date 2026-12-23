@@ -10,11 +10,12 @@ ray tracing for light transport, ray marching for participating media.
 ```
 packages/helios/src/
   core/        GPUContext (adapter/device), Engine (loop + facade)
-  scene/       Scene, Mesh, Geometry, Material, Camera, Environment, primitives
+  scene/       Scene, Mesh, Geometry, Material, Texture, Camera, Environment, primitives
   accel/       BVH builder (CPU, binned SAH)
-  render/      Renderer (frame orchestration), RenderSettings + presets
+  render/      Renderer (frame orchestration), RenderSettings + presets, TextureArray (texture upload + mips)
     passes/    One class per GPU pass (PathTracePass, PresentPass, ...)
   shaders/     WGSL as TS string modules (common, bvh, bsdf, pathtrace, atmosphere, volumes, post, present)
+  loaders/     GLTFLoader (glTF 2.0 .gltf/.glb -> Mesh/Material/Camera)
   controls/    OrbitControls (mouse), FlyControls (keyboard)
   math/        vec3 / mat4 helpers (tuples + Float32Array, no classes)
 examples/      One folder per example + shared UI; gallery at examples/index.html

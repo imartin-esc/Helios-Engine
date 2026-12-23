@@ -1,0 +1,111 @@
+// Textures: GPU layouts, material packing, UVs through Scene.compile and the glTF loader.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Material, Texture, Scene, Mesh, Geometry, createPlane, parseGLTF } from '../packages/helios/src/index.ts';
+import { TRIANGLE_FLOATS } from '../packages/helios/src/scene/Scene.ts';
+import { commonWGSL } from '../packages/helios/src/shaders/common.wgsl.ts';
+
+const pixels = (rgba: number[]) => Texture.fromPixels(1, 1, new Uint8Array(rgba));
+
+/** Size in floats of a WGSL struct made only of 4-component vectors. */
+function vec4Floats(struct: string): number {
+  const start = commonWGSL.indexOf(`struct ${struct} {`);
+  const body = commonWGSL.slice(start, commonWGSL.indexOf('}', start));
+  const fields = [...body.replace(/\/\/.*$/gm, '').matchAll(/\w+:\s*(vec\d[fu])/g)].map((m) => m[1]);
+  assert.ok(fields.every((f) => f.startsWith('vec4')), `${struct} holds only vec4s`);
+  return fields.length * 4;
+}
+
+test('textures: Triangle and Material WGSL structs match the TS writers', () => {
+  assert.equal(vec4Floats('Triangle'), TRIANGLE_FLOATS);
+  assert.equal(vec4Floats('Material'), Material.GPU_FLOATS);
+});
+
+test('textures: Material.writeGPU packs map layers, wrap modes, sRGB and the UV transform', () => {
+  const base = pixels([255, 255, 255, 255]);
+  const nrm = pixels([128, 128, 255, 255]);
+  nrm.colorSpace = 'linear';
+  nrm.wrapS = 'mirror';
+  nrm.wrapT = 'clamp';
+  const m = new Material({ baseColorMap: base, normalMap: nrm, normalScale: 0.5, occlusionStrength: 0.25, uvTransform: { offset: [0.1, 0.2], scale: [2, 3], rotation: Math.PI / 2 } });
+  const out = new Float32Array(Material.GPU_FLOATS);
+  const u = new Uint32Array(out.buffer);
+  m.writeGPU(out, 0, (t) => (t === base ? 3 : t === nrm ? 7 : -1));
+  assert.equal(u[12], 3 | (1 << 20), 'base colour: layer 3, repeat, sRGB');
+  assert.equal(u[13], 0xffffffff, 'no metallic-roughness map');
+  assert.equal(u[14], 7 | (2 << 16) | (1 << 18), 'normal: layer 7, mirror u, clamp v, linear');
+  assert.equal(u[16], 0xffffffff, 'no emission map');
+  assert.equal(out[17], 0.5);
+  assert.equal(out[18], 0.25);
+  // uv' = T R S uv (glTF KHR_texture_transform): (1, 0) scales to (2, 0), rotates to (0, -2), then offsets.
+  const apply = (x: number, y: number) => [out[20] * x + out[21] * y + out[22], out[24] * x + out[25] * y + out[26]];
+  const [x, y] = apply(1, 0);
+  assert.ok(Math.abs(x - 0.1) < 1e-6 && Math.abs(y - (0.2 - 2)) < 1e-6, `${x}, ${y}`);
+  // A texture the renderer has not uploaded is left out rather than pointing at a wrong layer.
+  m.writeGPU(out, 0, () => -1);
+  assert.equal(u[12], 0xffffffff);
+});
+
+test('textures: Scene.compile stores UVs per triangle and lists each texture once', () => {
+  const t1 = pixels([255, 0, 0, 255]), t2 = pixels([0, 255, 0, 255]);
+  const a = new Material({ baseColorMap: t1, metallicRoughnessMap: t2, occlusionMap: t2 });
+  const b = new Material({ baseColorMap: t1 });
+  const plane = createPlane(2, 2);
+  const c = new Scene().add(new Mesh(plane, a), new Mesh(plane, b).setPosition(5, 0, 0)).compile();
+  assert.deepEqual(c.textures, [t1, t2]);
+  assert.equal(c.textureLayers.get(t2), 1);
+  for (let i = 0; i < c.triangleCount; i++) {
+    const o = i * TRIANGLE_FLOATS;
+    // Each vertex's UV matches its position on the plane (u along +x, v along +z), whatever the BVH order.
+    const verts: [number, number, number][] = [[o, o + 24, o + 25], [o + 4, o + 26, o + 27], [o + 8, o + 7, o + 11]];
+    for (const [p, iu, iv] of verts) {
+      const px = c.triangles[p] - (c.triangles[p] > 2.5 ? 5 : 0), pz = c.triangles[p + 2];
+      assert.equal(c.triangles[iu], px > 0 ? 1 : 0);
+      assert.equal(c.triangles[iv], pz > 0 ? 1 : 0);
+    }
+  }
+  // Geometry without UVs gets zeros.
+  const tri = new Geometry(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Uint32Array([0, 1, 2]));
+  const bare = new Scene().add(new Mesh(tri, a)).compile();
+  assert.deepEqual([...bare.triangles.subarray(24, 28)], [0, 0, 0, 0]);
+  assert.throws(() => new Geometry(new Float32Array(9), new Uint32Array([0, 1, 2]), undefined, new Float32Array(4)));
+});
+
+test('textures: averages are linear, and an emission map weights light sampling', () => {
+  const grey = Texture.fromPixels(2, 1, new Uint8Array([188, 188, 188, 255, 188, 188, 188, 255]));
+  assert.ok(Math.abs(grey.average[0] - 0.5) < 0.01, 'sRGB 188 is linear 0.5');
+  const lin = Texture.fromPixels(1, 1, new Uint8Array([128, 0, 0, 255]), { colorSpace: 'linear' });
+  assert.ok(Math.abs(lin.average[0] - 128 / 255) < 1e-6);
+  assert.throws(() => Texture.fromPixels(2, 2, new Uint8Array(4)));
+
+  const tri = new Geometry(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Uint32Array([0, 1, 2]));
+  const compile = (map: Texture | null) => new Scene().add(new Mesh(tri, new Material({ emission: [1, 1, 1], emissionMap: map }))).compile();
+  const half = Texture.fromPixels(1, 1, new Uint8Array([128, 128, 128, 255]), { colorSpace: 'linear' });
+  assert.ok(Math.abs(compile(half).lightPower / compile(null).lightPower - 128 / 255) < 1e-6);
+  assert.equal(compile(pixels([0, 0, 0, 255])).lightCount, 0, 'a black emission map emits nothing');
+});
+
+test('textures: glTF TEXCOORD_0 becomes Geometry.uvs; textures need a browser', async () => {
+  const f32 = (a: number[]) => new Uint8Array(new Float32Array(a).buffer);
+  const pos = f32([0, 0, 0, 1, 0, 0, 1, 1, 0]), uv = f32([0, 1, 1, 1, 1, 0]);
+  const json = {
+    asset: { version: '2.0' },
+    buffers: [{ byteLength: 60, uri: 'data:application/octet-stream;base64,' + Buffer.concat([pos, uv]).toString('base64') }],
+    bufferViews: [{ buffer: 0, byteLength: 36 }, { buffer: 0, byteOffset: 36, byteLength: 24 }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+    ],
+    images: [{ uri: 'albedo.png' }],
+    textures: [{ source: 0 }],
+    materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+    nodes: [{ mesh: 0 }],
+    scenes: [{ nodes: [0] }],
+  };
+  const r = await parseGLTF(json, { resolve: async () => new ArrayBuffer(0) });
+  // No NORMAL: flat shading duplicates vertices, and the UVs follow them.
+  assert.deepEqual([...r.meshes[0].geometry.uvs!], [0, 1, 1, 1, 1, 0]);
+  assert.equal(r.materials[0].baseColorMap, null);
+  assert.ok(r.warnings.some((w) => /outside the browser/.test(w)), r.warnings.join('; '));
+});

@@ -1,11 +1,12 @@
 import { Environment } from './Environment.ts';
 import { Material } from './Material.ts';
+import type { Texture } from './Texture.ts';
 import type { Mesh } from './Mesh.ts';
 import { mat4 } from '../math/mat4.ts';
 import { buildBVH, BVH_NODE_FLOATS } from '../accel/BVH.ts';
 
-/** Floats per triangle in the GPU triangle buffer (6 x vec4f). */
-export const TRIANGLE_FLOATS = 24;
+/** Floats per triangle in the GPU triangle buffer (7 x vec4f). */
+export const TRIANGLE_FLOATS = 28;
 /** Floats per entry in the GPU light buffer (u32 tri, f32 area, f32 cdf, f32 pmf). */
 export const LIGHT_FLOATS = 4;
 
@@ -18,6 +19,9 @@ export interface CompiledScene {
   bvhDepth: number;
   materials: Float32Array<ArrayBuffer>;
   materialList: Material[];
+  /** Textures used by the materials; a texture's index here is its texture-array layer. */
+  textures: Texture[];
+  textureLayers: Map<Texture, number>;
   lights: Float32Array<ArrayBuffer>;
   lightCount: number;
   /** Σ luminance(Le) · area · π over emissive triangles (total emitted power, luminance units). */
@@ -73,7 +77,7 @@ export class Scene {
       if (id === undefined) ids.set(m.geometry, (id = nextGeometryId++));
       let mid = materialIds.get(m.material);
       if (mid === undefined) materialIds.set(m.material, (mid = nextMaterialId++));
-      parts.push(`${id}:${mid}:${m.visible ? 1 : 0}:${m.position}:${m.rotation}:${m.scale}`);
+      parts.push(`${id}:${mid}:${m.visible ? 1 : 0}:${m.position}:${m.rotation}:${m.scale}:${m.transform ? m.transform.join(',') : ''}`);
     }
     return parts.join('|');
   }
@@ -83,6 +87,8 @@ export class Scene {
     const t0 = performance.now();
     const materialList = this.collectMaterials();
     const materialIndex = new Map(materialList.map((m, i) => [m, i]));
+    const textures = [...new Set(materialList.flatMap((m) => m.textures))];
+    const textureLayers = new Map(textures.map((t, i) => [t, i]));
 
     let triCount = 0;
     for (const m of this.meshes) if (m.visible) triCount += m.geometry.triangleCount;
@@ -100,7 +106,7 @@ export class Scene {
       const M = mesh.matrix;
       const N = mat4.normalMatrix(M);
       const mi = materialIndex.get(mesh.material)!;
-      const P = g.positions, Nn = g.normals, I = g.indices;
+      const P = g.positions, Nn = g.normals, I = g.indices, UV = g.uvs;
       // Pre-transform vertices once per mesh.
       const wp = new Float32Array(P.length);
       const wn = new Float32Array(P.length);
@@ -140,6 +146,13 @@ export class Scene {
           raw[o + 12 + c * 4 + 2] = wn[vi + 2];
         }
         raw[o + 3] = mi; // material index lives in v0.w
+        if (UV) {
+          // uv0, uv1 in the last vec4; uv2 in v1.w / v2.w.
+          const a = I[k] * 2, b = I[k + 1] * 2, c = I[k + 2] * 2;
+          raw[o + 24] = UV[a]; raw[o + 25] = UV[a + 1];
+          raw[o + 26] = UV[b]; raw[o + 27] = UV[b + 1];
+          raw[o + 7] = UV[c]; raw[o + 11] = UV[c + 1];
+        }
         const b = t * 6;
         for (let a = 0; a < 3; a++) {
           const x0 = raw[o + a], x1 = raw[o + 4 + a], x2 = raw[o + 8 + a];
@@ -172,8 +185,9 @@ export class Scene {
       const cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
       const a = 0.5 * Math.hypot(cx, cy, cz);
       if (a <= 0) continue;
-      const e = mat.emission, s = mat.emissionStrength;
-      const lum = (0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]) * s;
+      const e = mat.averageEmission;
+      const lum = 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2];
+      if (lum <= 0) continue;
       lightTris.push(i);
       lightArea.push(a);
       lightPower.push(a * lum);
@@ -202,7 +216,8 @@ export class Scene {
     casters.set(casterList, 4);
 
     const materials = new Float32Array(materialList.length * Material.GPU_FLOATS);
-    materialList.forEach((m, i) => m.writeGPU(materials, i * Material.GPU_FLOATS));
+    const layerOf = (t: Texture) => textureLayers.get(t) ?? -1;
+    materialList.forEach((m, i) => m.writeGPU(materials, i * Material.GPU_FLOATS, layerOf));
 
     return {
       triangles,
@@ -212,6 +227,8 @@ export class Scene {
       bvhDepth: bvh.depth,
       materials,
       materialList,
+      textures,
+      textureLayers,
       lights,
       lightCount,
       lightPower: lightPower.reduce((a, p) => a + p, 0) * Math.PI,

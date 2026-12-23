@@ -19,12 +19,21 @@ export {
 export { Scene, type CompiledScene } from './scene/Scene.ts';
 export { Mesh } from './scene/Mesh.ts';
 export { Geometry } from './scene/Geometry.ts';
-export { Material, type MaterialOptions } from './scene/Material.ts';
+export { Material, type MaterialOptions, type UVTransform } from './scene/Material.ts';
+export {
+  Texture,
+  type TextureOptions,
+  type TextureSource,
+  type TexturePixels,
+  type TextureWrap,
+  type TextureColorSpace,
+} from './scene/Texture.ts';
 export { Camera } from './scene/Camera.ts';
 export { Environment } from './scene/Environment.ts';
 export { Atmosphere, sunPosition, type SunPositionOptions } from './scene/Atmosphere.ts';
 export { Clouds, Fog } from './scene/Clouds.ts';
 export { createBox, createPlane, createSphere } from './scene/primitives.ts';
+export { loadGLTF, parseGLTF, type GLTFOptions, type GLTFResult, type GLTFCamera, type GLTFResolver } from './loaders/GLTFLoader.ts';
 
 export { OrbitControls } from './controls/OrbitControls.ts';
 export { FlyControls, type FlyControlsOptions } from './controls/FlyControls.ts';

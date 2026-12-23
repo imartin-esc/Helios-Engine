@@ -5,6 +5,8 @@ import type { Environment } from '../../scene/Environment.ts';
 import type { RenderSettings } from '../RenderSettings.ts';
 import type { FrameBuffers } from '../FrameBuffers.ts';
 import { createComputePipeline, bufferKey } from '../gpuUtil.ts';
+import { TextureArrayBuilder, type TextureArray } from '../TextureArray.ts';
+import type { Texture } from '../../scene/Texture.ts';
 
 const UNIFORM_SIZE = 208;
 const MAX_PHOTONS = 65535 * LIGHTTRACE_WORKGROUP;
@@ -21,6 +23,11 @@ export interface PathTraceFrame {
   /** Cloud and fog uniforms, cloud noise and its sampler (from the atmosphere pass). */
   volumes: { uniforms: GPUBuffer; noise: GPUTextureView; sampler: GPUSampler };
 }
+
+/** Scenes up to this size (all buffers) upload in one go. */
+const SYNC_UPLOAD_BYTES = 64 << 20;
+/** Larger scenes upload in pieces of this size, one at a time. */
+const UPLOAD_CHUNK_BYTES = 32 << 20;
 
 /**
  * Compute pass that traces full paths from the camera, writing this frame's
@@ -44,6 +51,12 @@ export class PathTracePass {
   private casterData = new Float32Array(4);
   private lightPower = 0;
   private readonly bindGroups = new Map<string, GPUBindGroup>();
+  private destroyed = false;
+  private readonly textureBuilder: TextureArrayBuilder;
+  private textures: TextureArray;
+  /** Identity of the uploaded texture set: texture ids + max size. */
+  private textureKey = '';
+  private readonly textureSampler: GPUSampler;
 
   triangleCount = 0;
   lightCount = 0;
@@ -55,27 +68,84 @@ export class PathTracePass {
       size: UNIFORM_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.textureBuilder = new TextureArrayBuilder(device);
+    this.textures = this.textureBuilder.empty();
+    // Wrapping is done in the shader (per texture); 'repeat' keeps bilinear taps seamless for the common case.
+    this.textureSampler = device.createSampler({
+      label: 'material-textures', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
+      addressModeU: 'repeat', addressModeV: 'repeat',
+    });
   }
 
   async init(): Promise<void> {
     [this.pipeline, this.lightPipeline] = await Promise.all([
       createComputePipeline(this.device, 'pathtrace', pathtraceWGSL, 'main'),
       createComputePipeline(this.device, 'lighttrace', pathtraceWGSL, 'lightTrace'),
+      this.textureBuilder.init(),
     ]);
   }
 
-  /** Upload a freshly compiled scene (geometry, BVH, materials, lights). */
-  uploadScene(scene: CompiledScene): void {
+  /**
+   * Upload a freshly compiled scene (geometry, BVH, materials, lights).
+   * Scenes up to {@link SYNC_UPLOAD_BYTES} are installed immediately (returns
+   * undefined). Larger ones upload in pieces, each awaited, and are installed
+   * when complete (returns a promise); the previous scene stays in use until
+   * then. Firefox loses the device ("Out of memory") when a few hundred MB
+   * are in flight to the GPU at once. A changed set of textures always
+   * uploads in the background (images are resampled and mipmapped first).
+   */
+  uploadScene(scene: CompiledScene, maxTextureSize: number): Promise<void> | undefined {
+    const textureKey = textureSetKey(scene.textures, maxTextureSize);
+    const newTextures = textureKey !== this.textureKey;
+    const parts = { triangles: scene.triangles, casters: scene.casters, bvh: scene.bvhNodes, lights: scene.lights };
+    const total = Object.values(parts).reduce((n, d) => n + d.byteLength, 0);
+    const buffers = Object.fromEntries(Object.entries(parts).map(([label, d]) => [label, this.device.createBuffer({
+      label, size: Math.max(16, Math.ceil(d.byteLength / 4) * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    })])) as Record<keyof typeof parts, GPUBuffer>;
+    if (total <= SYNC_UPLOAD_BYTES && !newTextures) {
+      for (const k of Object.keys(parts) as (keyof typeof parts)[]) this.device.queue.writeBuffer(buffers[k], 0, parts[k]);
+      this.installScene(scene, buffers);
+      return undefined;
+    }
+    return (async () => {
+      let textures: TextureArray | null = null;
+      if (newTextures) {
+        textures = await this.textureBuilder.build(scene.textures, maxTextureSize, () => this.destroyed);
+      }
+      for (const k of Object.keys(parts) as (keyof typeof parts)[]) {
+        const d = parts[k];
+        for (let o = 0; o < d.byteLength; o += UPLOAD_CHUNK_BYTES) {
+          if (this.destroyed) break;
+          this.device.queue.writeBuffer(buffers[k], o, d.buffer, d.byteOffset + o, Math.min(UPLOAD_CHUNK_BYTES, d.byteLength - o));
+          await this.device.queue.onSubmittedWorkDone();
+        }
+      }
+      if (this.destroyed) {
+        for (const b of Object.values(buffers)) b.destroy();
+        textures?.texture.destroy();
+        return;
+      }
+      if (textures) {
+        this.textures.texture.destroy();
+        this.textures = textures;
+        this.textureKey = textureKey;
+      }
+      this.installScene(scene, buffers);
+    })();
+  }
+
+  private installScene(scene: CompiledScene, b: { triangles: GPUBuffer; casters: GPUBuffer; bvh: GPUBuffer; lights: GPUBuffer }): void {
+    // Work already submitted keeps the old buffers alive until it finishes.
     this.triangleBuffer?.destroy();
     this.bvhBuffer?.destroy();
     this.lightBuffer?.destroy();
     this.casterBuffer?.destroy();
-    this.triangleBuffer = this.createStorage('triangles', scene.triangles);
-    this.casterBuffer = this.createStorage('casters', scene.casters);
+    this.triangleBuffer = b.triangles;
+    this.bvhBuffer = b.bvh;
+    this.lightBuffer = b.lights;
+    this.casterBuffer = b.casters;
     this.casterData = scene.casters;
     this.lightPower = scene.lightPower;
-    this.bvhBuffer = this.createStorage('bvh', scene.bvhNodes);
-    this.lightBuffer = this.createStorage('lights', scene.lights);
     this.uploadMaterials(scene.materials);
     this.triangleCount = scene.triangleCount;
     this.lightCount = scene.lightCount;
@@ -106,6 +176,8 @@ export class PathTracePass {
       { binding: 10, resource: { buffer: f.volumes.uniforms } },
       { binding: 11, resource: f.volumes.noise },
       { binding: 12, resource: f.volumes.sampler },
+      { binding: 13, resource: this.textures.view },
+      { binding: 14, resource: this.textureSampler },
     ];
     if (this.bindGroups.size > 16) this.bindGroups.clear();
 
@@ -225,8 +297,23 @@ export class PathTracePass {
   }
 
   destroy(): void {
+    this.destroyed = true;
     for (const b of [this.uniformBuffer, this.triangleBuffer, this.bvhBuffer, this.materialBuffer, this.lightBuffer, this.casterBuffer]) {
       b?.destroy();
     }
+    this.textures.texture.destroy();
   }
+}
+
+const textureIds = new WeakMap<Texture, number>();
+let nextTextureId = 1;
+
+function textureSetKey(textures: Texture[], maxSize: number): string {
+  if (!textures.length) return '';
+  const ids = textures.map((t) => {
+    let id = textureIds.get(t);
+    if (id === undefined) textureIds.set(t, (id = nextTextureId++));
+    return id;
+  });
+  return `${TextureArrayBuilder.layerSize(textures, maxSize)}:${ids.join(',')}`;
 }

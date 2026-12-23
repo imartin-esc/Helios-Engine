@@ -3,13 +3,15 @@ import type { FrameBuffers } from '../FrameBuffers.ts';
 import type { Vec3 } from '../../math/vec3.ts';
 import { createComputePipeline } from '../gpuUtil.ts';
 
-type Entry = 'prepare' | 'downsample' | 'upsample' | 'godRayMask' | 'godRayBlur';
+type Entry = 'prepare' | 'downsample' | 'upsample' | 'godRayMask' | 'godRayBlur' | 'flareSource' | 'lensFlare';
 
 /** Bloom levels at most (the coarsest is 1/128 of the render size). */
 const MAX_BLOOM_LEVELS = 7;
 /** Uniform slots (one per dispatch), 256-byte aligned. */
 const SLOT = 256;
-const MAX_SLOTS = 4 + 2 * MAX_BLOOM_LEVELS;
+const MAX_SLOTS = 8 + 2 * MAX_BLOOM_LEVELS;
+/** Bytes of PostParams. */
+const PARAMS_SIZE = 80;
 /** Taps per god-ray cascade (matches godRayBlur). */
 const RAY_TAPS = 32;
 /** God-ray source clamp (exposed luminance): keeps the sun disk from swamping the rays. */
@@ -18,6 +20,12 @@ const RAY_MAX_LUM = 4;
 const RAY_FALLOFF = 32;
 /** Weight falloff along each ray, towards the sun (higher = rays fade faster away from gaps). */
 const RAY_DECAY = 5;
+/** Lens flare: only light this bright (exposed luminance) flares... */
+const FLARE_THRESHOLD = 2;
+/** ...clamped to this much above it. */
+const FLARE_MAX_LUM = 400;
+/** Flare brightness at lensFlare = 1. */
+const FLARE_GAIN = 0.25;
 
 export interface PostFrame {
   /** Linear exposure multiplier. */
@@ -28,6 +36,8 @@ export interface PostFrame {
   godRays: number;
   /** How far rays reach, 0–1 (1 = across the whole screen). */
   godRayLength: number;
+  /** Lens flare strength (0 = off). */
+  lensFlare: number;
   sunDirection: Vec3;
   /** Camera basis and lens, to find the sun on screen. */
   right: Vec3;
@@ -41,11 +51,13 @@ export interface PostFrame {
 export interface PostResult {
   bloom: GPUTextureView;
   rays: GPUTextureView;
+  flare: GPUTextureView;
   /** Fraction of the image kept (1 - bloom strength). */
   bloomKeep: number;
   /** Weight of the bloom texture (it holds the sum of all levels). */
   bloomWeight: number;
   rayWeight: number;
+  flareWeight: number;
   /** Changes whenever the textures are reallocated. */
   generation: number;
 }
@@ -59,12 +71,18 @@ interface Targets {
   mask: GPUTexture;
   raysA: GPUTexture;
   rays: GPUTexture;
+  /** Lens flare: thresholded source (1/2), its blur (1/4, 1/8), the flare (1/4). */
+  flareSrc: GPUTexture;
+  flareA: GPUTexture;
+  flareB: GPUTexture;
+  flare: GPUTexture;
   bloomView: GPUTextureView;
   raysView: GPUTextureView;
+  flareView: GPUTextureView;
 }
 
 /**
- * Bloom and screen-space god rays (shaders/post.wgsl.ts). Runs every
+ * Bloom, screen-space god rays and lens flare (shaders/post.wgsl.ts). Runs every
  * presented frame on the denoised image; roughly 0.2–0.5 ms at 1440p.
  */
 export class PostPass {
@@ -85,10 +103,10 @@ export class PostPass {
 
   async init(): Promise<void> {
     const make = (e: Entry) => createComputePipeline(this.device, `post-${e}`, postWGSL, e);
-    const [prepare, downsample, upsample, godRayMask, godRayBlur] = await Promise.all(
-      (['prepare', 'downsample', 'upsample', 'godRayMask', 'godRayBlur'] as Entry[]).map(make),
+    const [prepare, downsample, upsample, godRayMask, godRayBlur, flareSource, lensFlare] = await Promise.all(
+      (['prepare', 'downsample', 'upsample', 'godRayMask', 'godRayBlur', 'flareSource', 'lensFlare'] as Entry[]).map(make),
     );
-    this.pipelines = { prepare, downsample, upsample, godRayMask, godRayBlur };
+    this.pipelines = { prepare, downsample, upsample, godRayMask, godRayBlur, flareSource, lensFlare };
   }
 
   encode(encoder: GPUCommandEncoder, fb: FrameBuffers, f: PostFrame): PostResult {
@@ -97,36 +115,42 @@ export class PostPass {
     const levels = t.down.length;
     const sun = this.sunOnScreen(f);
     const rays = f.godRays > 0 && sun.fade > 0 ? f.godRays * sun.fade : 0;
+    const flare = Math.max(0, f.lensFlare);
     const result: PostResult = {
       bloom: t.bloomView,
       rays: t.raysView,
+      flare: t.flareView,
       bloomKeep: 1 - bloom,
       bloomWeight: bloom / levels,
       rayWeight: rays,
+      flareWeight: flare * FLARE_GAIN,
       generation: this.generation,
     };
-    if (!this.pipelines || (bloom <= 0 && rays <= 0)) {
+    if (!this.pipelines || (bloom <= 0 && rays <= 0 && flare <= 0)) {
       result.bloomKeep = 1;
       result.bloomWeight = 0;
       result.rayWeight = 0;
+      result.flareWeight = 0;
       return result;
     }
 
     // Uniform slots, one per dispatch.
     const F = new Float32Array(this.slotData), U = new Uint32Array(this.slotData);
     let slot = 0;
-    const param = (src: [number, number], dst: [number, number], p: { karis?: boolean; logRange?: number; decay?: number; tapOffset?: number } = {}) => {
+    const param = (src: [number, number], dst: [number, number], p: { karis?: boolean; logRange?: number; decay?: number; tapOffset?: number; maxLum?: number } = {}) => {
       const o = (slot * SLOT) / 4;
       U[o] = src[0]; U[o + 1] = src[1]; U[o + 2] = dst[0]; U[o + 3] = dst[1];
       F[o + 4] = f.exposure;
       U[o + 5] = p.karis ? 1 : 0;
-      F[o + 6] = RAY_MAX_LUM;
+      F[o + 6] = p.maxLum ?? RAY_MAX_LUM;
       F[o + 7] = p.decay ?? 0;
       F[o + 8] = sun.uv[0]; F[o + 9] = sun.uv[1];
       F[o + 10] = p.logRange ?? 0;
       F[o + 11] = RAY_FALLOFF;
       F.set(f.sunDirection, o + 12);
       F[o + 15] = p.tapOffset ?? 0;
+      F[o + 16] = FLARE_THRESHOLD;
+      F[o + 17] = f.aspect;
       return slot++;
     };
 
@@ -160,6 +184,14 @@ export class PostPass {
       run('godRayMask', param(full, half), half, { src: t.full, dst: t.mask });
       run('godRayBlur', param(half, half, { logRange: logRange / RAY_TAPS, tapOffset: 0.5 }), half, { src: t.mask, dst: t.raysA });
       run('godRayBlur', param(half, half, { logRange, decay: RAY_DECAY }), half, { src: t.raysA, dst: t.rays });
+    }
+    if (flare > 0) {
+      run('flareSource', param(full, size(t.flareSrc), { maxLum: FLARE_MAX_LUM }), size(t.flareSrc), { src: t.full, dst: t.flareSrc });
+      run('downsample', param(size(t.flareSrc), size(t.flareA)), size(t.flareA), { src: t.flareSrc, dst: t.flareA });
+      run('downsample', param(size(t.flareA), size(t.flareB)), size(t.flareB), { src: t.flareA, dst: t.flareB });
+      run('lensFlare', param(size(t.flareB), size(t.flare)), size(t.flare), { src: t.flareB, dst: t.flare });
+    } else {
+      result.flareWeight = 0;
     }
     pass.end();
     this.device.queue.writeBuffer(this.uniforms, 0, this.slotData, 0, slot * SLOT);
@@ -198,14 +230,20 @@ export class PostPass {
       up.push(tex(`bloom-up-${up.length}`, w, h));
     }
     const hw = Math.ceil(width / 2), hh = Math.ceil(height / 2);
+    const qw = Math.ceil(hw / 2), qh = Math.ceil(hh / 2);
     const rays = tex('godrays', hw, hh);
+    const flare = tex('flare', qw, qh);
     this.targets = {
-      width, height, down, up, rays,
+      width, height, down, up, rays, flare,
       full: tex('post-full', width, height),
       mask: tex('godrays-mask', hw, hh),
       raysA: tex('godrays-a', hw, hh),
+      flareSrc: tex('flare-src', hw, hh),
+      flareA: tex('flare-a', qw, qh),
+      flareB: tex('flare-b', Math.ceil(qw / 2), Math.ceil(qh / 2)),
       bloomView: up[0].createView(),
       raysView: rays.createView(),
+      flareView: flare.createView(),
     };
     this.bindGroups.clear();
     this.generation++;
@@ -218,14 +256,14 @@ export class PostPass {
     let bg = this.bindGroups.get(key);
     if (!bg) {
       const entries: GPUBindGroupEntry[] = [
-        { binding: 0, resource: { buffer: this.uniforms, offset: slot * SLOT, size: 64 } },
+        { binding: 0, resource: { buffer: this.uniforms, offset: slot * SLOT, size: PARAMS_SIZE } },
         { binding: 5, resource: res.dst.createView() },
       ];
       if (entry === 'prepare') entries.push({ binding: 1, resource: { buffer: fb.output } });
       // The current frame's G-buffer was written to this parity before the swap.
       if (entry === 'godRayMask') entries.push({ binding: 2, resource: { buffer: fb.gbufferPrevious } });
       if (res.src) entries.push({ binding: 3, resource: res.src.createView() });
-      if (entry === 'downsample' || entry === 'upsample' || entry === 'godRayBlur') entries.push({ binding: 4, resource: this.sampler });
+      if (entry === 'downsample' || entry === 'upsample' || entry === 'godRayBlur' || entry === 'lensFlare') entries.push({ binding: 4, resource: this.sampler });
       if (res.add) entries.push({ binding: 6, resource: res.add.createView() });
       bg = this.device.createBindGroup({ label: `post-${entry}-${slot}`, layout: this.pipelines![entry].getBindGroupLayout(0), entries });
       this.bindGroups.set(key, bg);
@@ -236,7 +274,7 @@ export class PostPass {
   private destroyTargets(): void {
     const t = this.targets;
     if (!t) return;
-    for (const x of [t.full, ...t.down, ...t.up, t.mask, t.raysA, t.rays]) x.destroy();
+    for (const x of [t.full, ...t.down, ...t.up, t.mask, t.raysA, t.rays, t.flareSrc, t.flareA, t.flareB, t.flare]) x.destroy();
     this.targets = null;
   }
 

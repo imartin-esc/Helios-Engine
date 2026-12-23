@@ -25,8 +25,12 @@ export class Environment {
   sunColor: Vec3 = [1.0, 0.95, 0.88];
   /** Sun irradiance multiplier (above the atmosphere if there is one). 0 disables the sun. */
   sunIntensity = 0;
-  /** Angular radius of the sun disk in radians (real sun ~0.0047; larger = softer shadows). */
-  sunAngularRadius = 0.02;
+  /**
+   * Angular radius of the sun disk in radians. Default: the real sun (0.267°).
+   * Larger values give softer shadows and a bigger, dimmer disk (the same
+   * total light spread over more sky).
+   */
+  sunAngularRadius = 0.004654;
   /** Physically based sky. When null the gradient below is used. */
   atmosphere: Atmosphere | null = null;
   /** Volumetric cloud layer, lit by the sun and sky; shades the scene. Needs `atmosphere`. */

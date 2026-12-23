@@ -18,6 +18,68 @@ How to use this file:
 
 ### Added
 
+- **glTF 2.0 loader**: `loadGLTF(url)` and `parseGLTF(data, options)` read
+  `.glb` and `.gltf` files (external, embedded or `data:` buffers, or files
+  handed over through a `resolve` callback, e.g. drag and drop). The result
+  holds `meshes` ready for `scene.add(...)`, `materials`, `cameras`, `bounds`
+  and `warnings` for anything skipped.
+  - Geometry: the scene's node hierarchy (TRS with quaternions, or
+    matrices), mesh instancing (shared `Geometry`), triangle lists, strips and
+    fans, any accessor layout (strides, normalised integers, sparse, so
+    `KHR_mesh_quantization` works), and flat normals for meshes without any,
+    as the spec asks.
+  - Materials: PBR metallic-roughness, plus
+    `KHR_materials_emissive_strength`, `_transmission`, `_ior` and
+    `_dispersion`. In browsers, base colour, metallic-roughness, normal,
+    occlusion and emissive textures load as `Texture`s, with their samplers'
+    wrap modes and `KHR_texture_transform` (one per material). A transmission
+    texture is approximated by its average. Option `textures: false` skips
+    them.
+  - `TEXCOORD_0` becomes `Geometry.uvs`.
+  - Perspective cameras become `Camera` objects.
+  - Not yet: alpha mask/blend, second UV sets, punctual lights, animation,
+    skins and morph targets (reported in `warnings`). Files that *require*
+    Draco or meshopt compression are rejected with a clear error.
+- **Textures.** `Material` gains `baseColorMap`, `metallicRoughnessMap`
+  (glTF layout: green = roughness, blue = metallic), `normalMap` (+
+  `normalScale`), `occlusionMap` (+ `occlusionStrength`), `emissionMap` and a
+  shared `uvTransform`. Each map multiplies its factor, as in glTF.
+  - `Texture` wraps an `ImageBitmap` or raw RGBA8 pixels (`Texture.fromPixels`,
+    `Texture.fromBlob`, `Texture.load`), with a colour space (`'srgb'` for
+    colours, `'linear'` for data) and `wrapS`/`wrapT` (`repeat`, `clamp`,
+    `mirror`).
+  - `Geometry` takes optional `uvs` (texture coordinate (0, 0) = top-left of
+    the image). `createBox`, `createPlane` and `createSphere` now have UVs.
+  - Textures are sampled per pixel with trilinear filtering; the mip level
+    comes from ray cones, so distant and reflected textures do not shimmer.
+    Normal maps use a tangent frame from each triangle's UVs (OpenGL / glTF
+    convention, +Y up). Occlusion maps dim indirect light only. Emission maps
+    weight light sampling by their average and are sampled per point by
+    next-event estimation.
+  - All of a scene's textures share one mipmapped texture array, resampled to
+    the largest texture's size, capped by the new setting
+    `RenderSettings.maxTextureSize` (512 / 1024 / 1024 / 2048 for low to
+    ultra). A changed set of textures uploads in the background.
+- **Lens flare and vignette.** `Camera.lensFlare` (0 = off): tinted ghosts
+  of very bright light (the sun, lamps, glints) mirrored through the image
+  centre, with chromatic fringes and a halo. `Camera.vignette` (0 = off,
+  1 = the natural cos⁴ falloff of a wide lens) darkens the corners before
+  tonemapping. Neither restarts accumulation. Both have sliders in the Sky
+  example.
+- `Mesh.transform`: an optional matrix applied before
+  `position`/`rotation`/`scale`. The glTF loader puts each node's place in the
+  file's hierarchy there, so loaded meshes can still be moved as usual.
+- New example **glTF viewer** (`examples/gltf/`): loads a generated sample
+  scene (`scripts/make-gltf-sample.mjs` writes `sample.glb`), any file given
+  as `?url=`, or a `.glb`/`.gltf` (with its `.bin` and images) dropped onto
+  the page, and lists the loader's warnings. The sample's floor is
+  procedural brick with base colour, normal and packed
+  occlusion/roughness/metal textures.
+  Models placed in `examples/gltf/models/` (git-ignored) open with
+  `?url=./models/...`. The loader was checked against 12 Khronos sample
+  models, including Sponza (69 textures), DamagedHelmet (all five map types) and a
+  1-million-triangle scene.
+
 - Docker setup that builds the example gallery and serves it as static files
   (live at experiments.isaacmartin.dev/helios-engine), and a `package-lock.json`.
 - **Temporal reprojection.** Moving the camera no longer throws away the
@@ -162,6 +224,21 @@ How to use this file:
 
 ### Changed
 
+- **The sun is as bright as the real one.** `fireflyClamp` now caps only
+  light that has bounced off a rough surface (where fireflies come from).
+  The sun seen directly, its reflections in mirrors and glass, and its
+  highlights on glossy surfaces keep their full brightness, so they bloom
+  and flare as in a photograph. Before, every sample was capped, which cut
+  the visible sun and its glints to 1/64–1/640 of their real brightness.
+- `Environment.sunAngularRadius` defaults to the real sun's 0.267°
+  (0.004654 rad) instead of 1.15°. Shadow edges are about 4× sharper and the
+  disk is smaller and brighter; the light it casts is unchanged. Set it
+  higher for softer shadows.
+- Triangles take 112 bytes on the GPU instead of 96, to hold texture
+  coordinates. Materials take 112 bytes instead of 48.
+- Scenes whose GPU data exceeds 64 MB (roughly 600k triangles) upload in the
+  background in 32 MB pieces; the previous scene keeps rendering until the new
+  one has arrived. Smaller scenes still upload at once.
 - Bloom is on by default (`Camera.bloom = 0.04`), so bright lights and the
   sun now have a soft glow. Set `camera.bloom = 0` for the previous look.
 - The frame is now *path trace → temporal → denoise → present*. Per-pixel
@@ -215,6 +292,9 @@ How to use this file:
 
 ### Fixed
 
+- Scenes of about a million triangles or more lost the GPU device ("Out of
+  memory") in Firefox, because a few hundred MB were in flight to the GPU at
+  once. They now upload in pieces (see Changed).
 - `npm run typecheck` and the library's type build pass again with current TypeScript:
   GPU upload arrays are typed `Float32Array<ArrayBuffer>`, and the tests have their
   own `tsconfig.json` with Node's types.

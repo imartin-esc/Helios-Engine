@@ -1,7 +1,7 @@
 /**
  * Resolve pass: averages the accumulation buffer, applies exposure, adds
- * bloom and god rays, tonemaps, encodes to sRGB and upscales (bilinear) to
- * the canvas size.
+ * bloom, god rays and lens flare, darkens the corners (vignette), tonemaps,
+ * encodes to sRGB and upscales (bilinear) to the canvas size.
  */
 export const presentWGSL = /* wgsl */ `
 struct PresentUniforms {
@@ -13,7 +13,8 @@ struct PresentUniforms {
   bloomKeep: f32,     // fraction of the image kept (1 - bloom strength)
   bloomWeight: f32,   // weight of the bloom texture (sum of all levels)
   rayWeight: f32,     // god-ray strength
-  pad: u32,
+  flareWeight: f32,   // lens-flare strength
+  vignette: f32,      // 0 = none, 1 = natural (cos^4) lens falloff
 }
 
 @group(0) @binding(0) var<uniform> params: PresentUniforms;
@@ -22,6 +23,7 @@ struct PresentUniforms {
 @group(0) @binding(2) var bloomTex: texture_2d<f32>;
 @group(0) @binding(3) var raysTex: texture_2d<f32>;
 @group(0) @binding(4) var postSampler: sampler;
+@group(0) @binding(5) var flareTex: texture_2d<f32>;
 
 struct VSOut {
   @builtin(position) pos: vec4f,
@@ -88,7 +90,14 @@ fn fs(@builtin(position) fragPos: vec4f) -> @location(0) vec4f {
   // Sampled unconditionally (uniform control flow); weights are 0 when off.
   let bloom = textureSampleLevel(bloomTex, postSampler, uv, 0.0).rgb;
   let rays = textureSampleLevel(raysTex, postSampler, uv, 0.0).rgb;
-  color = color * params.bloomKeep + bloom * params.bloomWeight + rays * params.rayWeight;
+  let flare = textureSampleLevel(flareTex, postSampler, uv, 0.0).rgb;
+  color = color * params.bloomKeep + bloom * params.bloomWeight + rays * params.rayWeight + flare * params.flareWeight;
+  // Vignette: the cos^4 falloff of a lens, with the corners ~40° off axis
+  // (tan = 0.84), blended in by strength. In linear light, before tonemapping.
+  let aspect = f32(params.outputRes.x) / f32(params.outputRes.y);
+  let d = (uv - 0.5) * vec2f(aspect, 1.0) * (2.0 * 0.84 / length(vec2f(aspect, 1.0)));
+  let falloff = 1.0 / ((1.0 + dot(d, d)) * (1.0 + dot(d, d)));
+  color *= mix(1.0, falloff, params.vignette);
   switch (params.tonemap) {
     case 1u: { color = acesFitted(color); }
     case 2u: { color = color / (1.0 + color); }

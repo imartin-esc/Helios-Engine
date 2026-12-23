@@ -1,18 +1,23 @@
 /**
  * Indexed triangle geometry in object space.
  * Normals are per-vertex; if omitted they are generated (flat-ish, area weighted).
+ * Texture coordinates are optional.
  */
 export class Geometry {
   readonly positions: Float32Array;
   readonly normals: Float32Array;
   readonly indices: Uint32Array;
+  /** Texture coordinates (2 per vertex; (0, 0) = top-left of the image), or null. */
+  readonly uvs: Float32Array | null;
 
-  constructor(positions: Float32Array, indices: Uint32Array, normals?: Float32Array) {
+  constructor(positions: Float32Array, indices: Uint32Array, normals?: Float32Array, uvs?: Float32Array | null) {
     if (positions.length % 3 !== 0) throw new Error('Geometry: positions length must be a multiple of 3');
     if (indices.length % 3 !== 0) throw new Error('Geometry: indices length must be a multiple of 3');
     this.positions = positions;
     this.indices = indices;
     this.normals = normals ?? Geometry.computeNormals(positions, indices);
+    if (uvs && uvs.length !== (positions.length / 3) * 2) throw new Error('Geometry: uvs must hold 2 values per vertex');
+    this.uvs = uvs ?? null;
   }
 
   get vertexCount(): number {

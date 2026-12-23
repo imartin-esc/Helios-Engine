@@ -34,8 +34,20 @@ export class Camera {
   godRays = 0;
   /** How far god rays reach from the sun, 0–1. 1 = right across the screen; lower = shorter rays. */
   godRayLength = 1;
+  /**
+   * Lens flare: ghosts (tinted reflections between lens elements, mirrored
+   * through the image centre) and a halo around very bright light such as
+   * the sun or a lamp seen directly. 0 = off, 1 = strong; 0.3–0.6 is typical.
+   */
+  lensFlare = 0;
+  /**
+   * Vignette: the darkening towards the image corners that every lens has
+   * (cos⁴ falloff). 0 = off, 1 = natural for a ~80° diagonal field of view
+   * (corners about 1.6 stops darker); 0.3–0.5 is subtle.
+   */
+  vignette = 0;
 
-  constructor(init?: Partial<Pick<Camera, 'position' | 'target' | 'up' | 'fov' | 'aperture' | 'focusDistance' | 'exposure' | 'autoExposure' | 'bloom' | 'godRays' | 'godRayLength'>>) {
+  constructor(init?: Partial<Pick<Camera, 'position' | 'target' | 'up' | 'fov' | 'aperture' | 'focusDistance' | 'exposure' | 'autoExposure' | 'bloom' | 'godRays' | 'godRayLength' | 'lensFlare' | 'vignette'>>) {
     Object.assign(this, init);
   }
 

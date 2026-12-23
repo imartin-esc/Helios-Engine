@@ -12,7 +12,13 @@ export interface RenderSettings {
   russianRouletteDepth: number;
   /** Stop accumulating after this many samples per pixel (0 = never stop). Saves power once converged. */
   maxSamples: number;
-  /** Clamp per-sample radiance to suppress fireflies (0 = off). Slightly biased, much faster convergence. */
+  /**
+   * Suppress fireflies (0 = off): caps the radiance a path brings back after
+   * it has bounced off a rough surface. Light seen directly or via mirrors and
+   * glass, and direct light on the first surface, are never clamped, so the
+   * sun and its glints keep their real brightness. Slightly biased, much
+   * faster convergence.
+   */
   fireflyClamp: number;
   tonemap: Tonemap;
   /**
@@ -44,6 +50,12 @@ export interface RenderSettings {
    * smoother, sharper clouds; the cost scales with the visible sky.
    */
   cloudSteps: number;
+  /**
+   * Largest texture size in texels. All of a scene's textures share one size
+   * (the largest image, rounded to a power of two, capped here), so this
+   * bounds texture memory: about 5.6 MB per texture at 1024, 22 MB at 2048.
+   */
+  maxTextureSize: number;
   /** Cap on device pixel ratio when sizing the canvas backing store. */
   maxPixelRatio: number;
 }
@@ -64,6 +76,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseStrength: 5,
     causticPhotons: 65536,
     cloudSteps: 32,
+    maxTextureSize: 512,
     maxPixelRatio: 1,
   },
   medium: {
@@ -81,6 +94,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseStrength: 4,
     causticPhotons: 131072,
     cloudSteps: 48,
+    maxTextureSize: 1024,
     maxPixelRatio: 1,
   },
   high: {
@@ -98,6 +112,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseStrength: 4,
     causticPhotons: 262144,
     cloudSteps: 64,
+    maxTextureSize: 1024,
     maxPixelRatio: 1.5,
   },
   ultra: {
@@ -117,6 +132,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     denoiseStrength: 4,
     causticPhotons: 1048576,
     cloudSteps: 96,
+    maxTextureSize: 2048,
     maxPixelRatio: 2,
   },
 };

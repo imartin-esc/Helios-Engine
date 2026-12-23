@@ -14,6 +14,10 @@
  *     The blur is a zoom about the sun, sampled uniformly in log scale: zooms
  *     compose by multiplying, so a fine pass followed by a coarse one covers
  *     the whole ray seamlessly (~1000 effective taps, no noise, no stamping).
+ *   - Lens flare: ghosts and a halo (Chapman, "Pseudo lens flare", 2013).
+ *     Light far brighter than average is blurred down to 1/8 resolution, then
+ *     sampled along the line through the image centre: reflections between
+ *     lens elements form tinted, mirrored images of bright sources there.
  */
 export const POST_WORKGROUP = 8;
 
@@ -30,6 +34,10 @@ struct PostParams {
   falloff: f32,      // god rays: exponent of the cosine weight around the sun
   sunDir: vec3f,
   tapOffset: f32,    // god rays: 0.5 on the fine pass (centred taps), 0 on the coarse one
+  threshold: f32,    // lens flare: exposed luminance above which light flares
+  aspect: f32,       // width / height
+  pad0: f32,
+  pad1: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: PostParams;
@@ -126,6 +134,75 @@ fn godRayMask(@builtin(global_invocation_id) id: vec3u) {
     sum += c * (keep / max(l, 1e-6)) * w;
   }
   textureStore(dst, id.xy, vec4f(sum * 0.25, 1.0));
+}
+
+// Lens-flare source at half resolution: light well above the image's
+// average, clamped like the god rays so the sun does not swamp everything.
+@compute @workgroup_size(WG, WG)
+fn flareSource(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= params.dstSize)) { return; }
+  var sum = vec3f(0.0);
+  for (var k = 0u; k < 4u; k++) {
+    let p = min(id.xy * 2u + vec2u(k & 1u, k >> 1u), params.srcSize - 1u);
+    let c = textureLoad(srcTex, p, 0).rgb;
+    let l = luma(c);
+    sum += c * (clamp(l - params.threshold, 0.0, params.maxLum) / max(l, 1e-6));
+  }
+  textureStore(dst, id.xy, vec4f(sum * 0.25, 1.0));
+}
+
+const GHOSTS: u32 = 6u;
+const GHOST_SPACING: f32 = 0.38;
+const HALO_RADIUS: f32 = 0.42;
+const CHROMA: f32 = 0.003;
+
+// Red, green and blue taps pulled apart along 'dir' (lens dispersion).
+fn chromaTap(uv: vec2f, dir: vec2f) -> vec3f {
+  return vec3f(tap(uv + dir).r, tap(uv).g, tap(uv - dir).b);
+}
+
+// 0 at the image edge (as wide as it is tall), 1 at the centre.
+fn centreWeight(uv: vec2f) -> f32 {
+  let d = (uv - 0.5) * vec2f(params.aspect, 1.0);
+  return max(0.0, 1.0 - length(d) / (0.5 * length(vec2f(params.aspect, 1.0))));
+}
+
+fn ghostTint(i: u32) -> vec3f {
+  switch (i) {
+    case 0u: { return vec3f(1.0, 0.85, 0.6); }
+    case 1u: { return vec3f(0.45, 0.65, 1.0); }
+    case 2u: { return vec3f(0.7, 1.0, 0.6); }
+    case 3u: { return vec3f(1.0, 0.55, 0.75); }
+    case 4u: { return vec3f(0.55, 0.9, 1.0); }
+    default: { return vec3f(1.0, 0.75, 0.45); }
+  }
+}
+
+// Ghosts and halo from the blurred source, at quarter resolution.
+@compute @workgroup_size(WG, WG)
+fn lensFlare(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= params.dstSize)) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(params.dstSize);
+  // Ghosts lie on the line from a light through the centre, mirrored.
+  let flipped = 1.0 - uv;
+  let toCentre = 0.5 - flipped;
+  let ghostStep = toCentre * GHOST_SPACING;
+  let len = length(toCentre * vec2f(params.aspect, 1.0));
+  // Unit length in height units (aspect corrected), so the halo is round.
+  let dir = toCentre / max(len, 1e-6);
+  let ca = dir * CHROMA;
+  var sum = vec3f(0.0);
+  for (var i = 0u; i < GHOSTS; i++) {
+    let o = flipped + ghostStep * f32(i);
+    if (any(o < vec2f(0.0)) || any(o > vec2f(1.0))) { continue; }
+    sum += chromaTap(o, ca * (1.0 + f32(i))) * ghostTint(i) * pow(centreWeight(o), 4.0);
+  }
+  // Halo: a ring of fixed radius around the image centre, traced out by lights near it.
+  let ho = flipped + dir * HALO_RADIUS;
+  if (len > 1e-6 && all(ho >= vec2f(0.0)) && all(ho <= vec2f(1.0))) {
+    sum += chromaTap(ho, ca * 3.0) * (0.5 * pow(centreWeight(ho), 5.0));
+  }
+  textureStore(dst, id.xy, vec4f(sum, 1.0));
 }
 
 // One cascade of the radial blur: a zoom towards the sun. Taps sit at

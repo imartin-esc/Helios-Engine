@@ -19,11 +19,12 @@ already uses the module layout the hybrid pipeline will build on. See
 - Physically based atmosphere (Rayleigh/Mie/ozone) with a sun that follows the time of day, sunsets, twilight and auto exposure
 - Light-traced caustics and spectral dispersion (rainbow fringes through glass)
 - CPU binned-SAH BVH
-- glTF-style PBR materials (metallic/roughness, transmission, IOR, emission)
+- glTF-style PBR materials (metallic/roughness, transmission, IOR, emission) with base colour, metallic-roughness, normal, occlusion and emission textures
+- glTF 2.0 loader (.glb / .gltf)
 - Orbit/pan/zoom mouse controls plus a WASD/QE + arrow-key fly camera
 - Temporal reprojection plus an SVGF-style denoiser, so the image stays clean while the camera moves and converges to the unbiased reference when it stops
 - `low` / `medium` / `high` / `ultra` quality presets, with every knob adjustable at runtime
-- ACES tonemapping, exposure, and internal resolution scaling
+- Bloom, god rays, lens flare and vignette; ACES tonemapping, exposure, and internal resolution scaling
 
 ## Quick start
 
@@ -58,7 +59,7 @@ WebGPU only works on HTTPS pages (or `localhost`), so put it behind a TLS proxy.
 ## Using the engine
 
 ```ts
-import { Engine, Scene, Mesh, Material, Camera, Environment, Clouds, Fog, OrbitControls, FlyControls, createSphere, createPlane } from 'helios-engine';
+import { Engine, Scene, Mesh, Material, Texture, Camera, Environment, Clouds, Fog, loadGLTF, OrbitControls, FlyControls, createSphere, createPlane } from 'helios-engine';
 
 const scene = new Scene();
 scene.environment = Environment.daylight();
@@ -69,7 +70,14 @@ scene.add(
   new Mesh(createSphere(1), new Material({ baseColor: [1, 0.8, 0.4], metallic: 1, roughness: 0.2 })).setPosition(0, 1, 0),
 );
 
-const camera = new Camera({ position: [0, 2, 6], target: [0, 1, 0], fov: 40, bloom: 0.04, godRays: 0.8 });
+// Textures: any image, multiplied with the material's factors.
+const bricks = new Material({ baseColorMap: await Texture.load('/textures/bricks.jpg'), normalMap: await Texture.load('/textures/bricks-normal.png', { colorSpace: 'linear' }) });
+
+// Or load a model: glTF 2.0, .glb or .gltf.
+const model = await loadGLTF('/models/helmet.glb');
+scene.add(...model.meshes);
+
+const camera = new Camera({ position: [0, 2, 6], target: [0, 1, 0], fov: 40, bloom: 0.04, godRays: 0.8, lensFlare: 0.4, vignette: 0.4 });
 const engine = await Engine.create(document.querySelector('canvas')!, { scene, camera, quality: 'high' });
 new OrbitControls(camera, engine.renderer.canvas);
 const fly = new FlyControls(camera); // WASD / QE / arrow keys

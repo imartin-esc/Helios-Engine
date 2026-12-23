@@ -6,3 +6,6 @@ dist-examples/
 .vscode/
 .idea/
 .claude/settings.local.json
+
+# Downloaded test models (Khronos glTF-Sample-Assets; see each LICENSE.md)
+examples/gltf/models/

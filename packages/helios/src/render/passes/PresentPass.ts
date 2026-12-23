@@ -13,9 +13,11 @@ export interface PresentFrame {
   exposureEV: number;
   tonemap: Tonemap;
   post: PostResult;
+  /** Vignette strength (0 = none, 1 = natural lens falloff). */
+  vignette: number;
 }
 
-/** Fullscreen pass: HDR accumulation + bloom + god rays -> tonemapped sRGB swapchain. */
+/** Fullscreen pass: HDR accumulation + bloom + god rays + lens flare + vignette -> tonemapped sRGB swapchain. */
 export class PresentPass {
   readonly device: GPUDevice;
   private readonly format: GPUTextureFormat;
@@ -61,6 +63,8 @@ export class PresentPass {
     fl[7] = f.post.bloomKeep;
     fl[8] = f.post.bloomWeight;
     fl[9] = f.post.rayWeight;
+    fl[10] = f.post.flareWeight;
+    fl[11] = Math.max(0, f.vignette);
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.data);
 
     if (!this.bindGroup || this.boundSource !== source || this.boundPost !== f.post.generation) {
@@ -73,6 +77,7 @@ export class PresentPass {
           { binding: 2, resource: f.post.bloom },
           { binding: 3, resource: f.post.rays },
           { binding: 4, resource: this.sampler },
+          { binding: 5, resource: f.post.flare },
         ],
       });
       this.boundSource = source;

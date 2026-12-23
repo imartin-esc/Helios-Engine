@@ -32,9 +32,11 @@ struct FrameUniforms {
 }
 
 // v0.w = material index, n0.w = light selection pdf / area (0 if not emissive)
+// Texture coordinates: uv.xy = vertex 0, uv.zw = vertex 1, (v1.w, v2.w) = vertex 2.
 struct Triangle {
   v0: vec4f, v1: vec4f, v2: vec4f,
   n0: vec4f, n1: vec4f, n2: vec4f,
+  uv: vec4f,
 }
 
 struct BVHNode {
@@ -47,6 +49,15 @@ struct Material {
   emission: vec4f,    // rgb = emitted radiance, w = dispersion (20 / Abbe number)
   // x = metallic, y = roughness, z = transmission, w = ior
   params: vec4f,
+  // Texture maps (base colour, metallic-roughness, normal, occlusion), packed:
+  // bits 0-15 texture-array layer (0xffff = none), 16-17 wrap u, 18-19 wrap v
+  // (0 repeat, 1 clamp, 2 mirror), 20 sRGB.
+  maps: vec4u,
+  // x = emission map (bitcast, packed like maps), y = normal scale, z = occlusion strength
+  maps2: vec4f,
+  // Texture transform: uv' = (dot(uvRow0.xy, uv) + uvRow0.z, dot(uvRow1.xy, uv) + uvRow1.z)
+  uvRow0: vec4f,
+  uvRow1: vec4f,
 }
 
 struct Light {

@@ -59,6 +59,9 @@ ${commonWGSL}
 @group(0) @binding(10) var<uniform> volumes: Volumes;
 @group(0) @binding(11) var cloudNoise: texture_3d<f32>;
 @group(0) @binding(12) var cloudSampler: sampler;
+// Material textures, one per layer, all the same size (render/TextureArray.ts).
+@group(0) @binding(13) var materialTextures: texture_2d_array<f32>;
+@group(0) @binding(14) var materialSampler: sampler;
 
 const CAUSTIC_SCALE: f32 = ${CAUSTIC_SCALE}.0;
 
@@ -73,19 +76,66 @@ ${fogWGSL}
 struct Surface {
   p: vec3f,
   ng: vec3f,        // geometric normal, facing the incoming ray
-  ns: vec3f,        // shading normal, facing the incoming ray
+  ns: vec3f,        // shading normal (normal mapped), facing the incoming ray
   frontFace: bool,  // ray hit the side the normals point to
   mat: u32,
   lightPdfArea: f32,
+  m: Material,      // the material with its textures applied at this point
+  ao: f32,          // occlusion map: scales light arriving indirectly
 }
 
-fn surfaceAt(hit: Hit, rd: vec3f) -> Surface {
+const NO_MAP: u32 = 0xffffu;
+
+fn hasMap(packed: u32) -> bool { return (packed & 0xffffu) != NO_MAP; }
+
+fn wrapCoord(x: f32, mode: u32) -> f32 {
+  if (mode == 1u) { return clamp(x, 0.0, 1.0); }
+  if (mode == 2u) { return 1.0 - abs(fract(x * 0.5) * 2.0 - 1.0); }
+  return x;
+}
+
+fn srgbDecode(c: vec3f) -> vec3f {
+  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+/** A texel of a packed map (see Material.maps), linear colour. */
+fn sampleMap(packed: u32, uv: vec2f, lod: f32) -> vec4f {
+  let wuv = vec2f(wrapCoord(uv.x, (packed >> 16u) & 3u), wrapCoord(uv.y, (packed >> 18u) & 3u));
+  let c = textureSampleLevel(materialTextures, materialSampler, wuv, packed & 0xffffu, lod);
+  return select(c, vec4f(srgbDecode(c.rgb), c.a), (packed & (1u << 20u)) != 0u);
+}
+
+fn materialUV(mat: Material, uv: vec2f) -> vec2f {
+  return vec2f(dot(mat.uvRow0.xy, uv) + mat.uvRow0.z, dot(mat.uvRow1.xy, uv) + mat.uvRow1.z);
+}
+
+/** Emitted radiance of a triangle at barycentrics (u, v), including its emission map. */
+fn triangleEmission(tri: Triangle, u: f32, v: f32) -> vec3f {
+  let mat = materials[u32(tri.v0.w)];
+  let packed = bitcast<u32>(mat.maps2.x);
+  if (!hasMap(packed)) { return mat.emission.rgb; }
+  let uv = tri.uv.xy * (1.0 - u - v) + tri.uv.zw * u + vec2f(tri.v1.w, tri.v2.w) * v;
+  return mat.emission.rgb * sampleMap(packed, materialUV(mat, uv), 0.0).rgb;
+}
+
+/** Pixel footprint angle of the camera (radians per pixel), for texture filtering. */
+fn pixelSpread() -> f32 {
+  return 2.0 * frame.tanHalfFov / f32(frame.resolution.y);
+}
+
+/**
+ * Surface at a hit. 'cone' is the width of the ray's footprint where it
+ * meets the surface (ray cones, Akenine-Möller et al. 2019): it picks the
+ * texture mip level, so distant and indirectly seen textures do not alias.
+ */
+fn surfaceAt(hit: Hit, rd: vec3f, cone: f32) -> Surface {
   let tri = triangles[hit.tri];
   let e1 = tri.v1.xyz - tri.v0.xyz;
   let e2 = tri.v2.xyz - tri.v0.xyz;
   let w = 1.0 - hit.u - hit.v;
   var ns = normalize(tri.n0.xyz * w + tri.n1.xyz * hit.u + tri.n2.xyz * hit.v);
-  var ng = normalize(cross(e1, e2));
+  let crossE = cross(e1, e2);
+  var ng = normalize(crossE);
   // Orient the geometric normal with the authored vertex normals so that
   // triangle winding order does not matter.
   if (dot(ng, ns) < 0.0) { ng = -ng; }
@@ -96,12 +146,61 @@ fn surfaceAt(hit: Hit, rd: vec3f) -> Surface {
     ng = -ng;
     ns = -ns;
   }
+  s.mat = u32(tri.v0.w);
+  s.lightPdfArea = tri.n0.w;
+  var m = materials[s.mat];
+  s.ao = 1.0;
+  let emissionMap = bitcast<u32>(m.maps2.x);
+  if (any((m.maps & vec4u(NO_MAP)) != vec4u(NO_MAP)) || hasMap(emissionMap)) {
+    let uv2 = vec2f(tri.v1.w, tri.v2.w);
+    let uv = materialUV(m, tri.uv.xy * w + tri.uv.zw * hit.u + uv2 * hit.v);
+    // UV edges after the texture transform (its linear part).
+    let A = mat2x2f(vec2f(m.uvRow0.x, m.uvRow1.x), vec2f(m.uvRow0.y, m.uvRow1.y));
+    let d1 = A * (tri.uv.zw - tri.uv.xy);
+    let d2 = A * (uv2 - tri.uv.xy);
+    let uvDet = d1.x * d2.y - d1.y * d2.x;
+    // Mip level: texels under the footprint, stretched by the viewing angle.
+    let texels = f32(textureDimensions(materialTextures).x);
+    let density = sqrt(abs(uvDet) / max(length(crossE), 1e-20)) * texels;
+    let lod = max(0.0, log2(max(cone, 1e-12) * density / max(abs(dot(rd, ng)), 0.1)));
+    if (hasMap(m.maps.x)) {
+      let c = sampleMap(m.maps.x, uv, lod);
+      m.baseColor = vec4f(m.baseColor.rgb * c.rgb, m.baseColor.a * c.a);
+    }
+    if (hasMap(m.maps.y)) {
+      let c = sampleMap(m.maps.y, uv, lod);
+      m.params.x *= c.b;
+      m.params.y *= c.g;
+    }
+    if (hasMap(m.maps.w)) {
+      s.ao = 1.0 + m.maps2.z * (sampleMap(m.maps.w, uv, lod).r - 1.0);
+    }
+    if (hasMap(emissionMap)) {
+      m.emission = vec4f(m.emission.rgb * sampleMap(emissionMap, uv, lod).rgb, m.emission.w);
+    }
+    if (hasMap(m.maps.z) && abs(uvDet) > 1e-20) {
+      // Tangent frame from the triangle's UV mapping (dp/du, dp/dv), made
+      // orthogonal to the smooth normal. glTF normal maps use +Y = up in the
+      // image, which is towards -v.
+      let r = 1.0 / uvDet;
+      let dpdu = (e1 * d2.y - e2 * d1.y) * r;
+      let dpdv = (e2 * d1.x - e1 * d2.x) * r;
+      let t = dpdu - ns * dot(ns, dpdu);
+      if (dot(t, t) > 1e-20) {
+        let T = normalize(t);
+        var B = cross(ns, T);
+        if (dot(B, dpdv) > 0.0) { B = -B; }
+        let tn = sampleMap(m.maps.z, uv, lod).xyz * 2.0 - 1.0;
+        let n = T * (tn.x * m.maps2.y) + B * (tn.y * m.maps2.y) + ns * max(tn.z, 1e-3);
+        if (dot(n, n) > 1e-12) { ns = normalize(n); }
+      }
+    }
+  }
+  s.m = m;
   // Avoid shading normals that point away from the viewer.
   if (dot(ns, -rd) <= 0.0) { ns = ng; }
   s.ng = ng;
   s.ns = ns;
-  s.mat = u32(tri.v0.w);
-  s.lightPdfArea = tri.n0.w;
   return s;
 }
 
@@ -210,7 +309,7 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
       if (e.pdf > 0.0) {
         let pdfLight = light.pmf * dist2 / (light.area * cosL);
         if (!traceOccluded(origin, wi, dist * (1.0 - 1e-4))) {
-          let Le = materials[u32(tri.v0.w)].emission.rgb;
+          let Le = triangleEmission(tri, b1, su - b1);
           let w = powerHeuristic(pdfLight, e.pdf);
           L += Le * e.f * (abs(Lloc.z) * w * fogTransmittance(origin, wi, dist) / pdfLight);
         }
@@ -288,7 +387,7 @@ fn fogLightsSegment(ro: vec3f, rd: vec3f, tSurface: f32) -> vec3f {
   if (cosL <= 1e-6 || traceOccluded(x, wi, dist * (1.0 - 1e-4))) { return vec3f(0.0); }
   let ph = hgPhase(dot(rd, wi), volumes.fogG);
   let pdfLight = light.pmf * dist2 / (light.area * cosL);
-  let Le = materials[u32(tri.v0.w)].emission.rgb;
+  let Le = triangleEmission(tri, b1, su - b1);
   let toPoint = sigma * fogTransmittance(ro, rd, t) / pdfT;
   return Le * (ph * powerHeuristic(pdfLight, ph) * fogTransmittance(x, wi, dist) * toPoint / pdfLight);
 }
@@ -301,6 +400,19 @@ fn fogLightsSegment(ro: vec3f, rd: vec3f, tSurface: f32) -> vec3f {
  */
 var<private> wavelengthU: f32;
 
+/**
+ * Firefly clamp for one contribution. Only light that has already bounced off
+ * a rough surface (or scattered in fog) is clamped: that is where fireflies
+ * come from (a rare path finding a small, bright light). Light seen directly,
+ * through mirrors and glass, or lighting the first rough surface keeps its
+ * real brightness, so the sun, its glints and its bloom are not dimmed.
+ */
+fn clampIndirect(c: vec3f, indirect: bool) -> vec3f {
+  if (!indirect || frame.fireflyClamp <= 0.0) { return c; }
+  let m = maxComponent(c);
+  return select(c, c * (frame.fireflyClamp / m), m > frame.fireflyClamp);
+}
+
 fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
   var ro = roIn;
   var rd = rdIn;
@@ -308,6 +420,8 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
   var throughput = vec3f(1.0);
   var lastPdf = 1.0;
   var lastDelta = true; // camera rays count emission fully
+  // Rough (non-specular) scattering vertices so far, fog included: decides what clampIndirect clamps.
+  var roughVertices = 0u;
   var lambda = 0.0;     // 0 = not yet spectral
   // Primary vertex was diffuse/glossy and every vertex since was glass: the
   // light tracer covers these paths once at least one glass vertex follows.
@@ -317,6 +431,9 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
 
   // Camera ray, possibly continued through mirrors and smooth glass: sees sharp, per-pixel clouds.
   var primary = true;
+  // Ray cone for texture filtering: footprint width at the ray origin and its spread angle.
+  var coneWidth = 0.0;
+  var coneSpread = pixelSpread();
 
   for (var bounce = 0u; bounce < frame.maxBounces; bounce++) {
     let hit = traceClosest(ro, rd, FAR);
@@ -333,7 +450,7 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
         var inscatter = fogLightsSegment(ro, rd, tSurface);
         let tn = fogSampleDistance(ro, rd, rand() * (1.0 - tFar), tSurface);
         if (tn < tSurface) { inscatter += (1.0 - tFar) * fogSunAt(ro + rd * tn, rd); }
-        radiance += throughput * volumes.fogAlbedo * inscatter;
+        radiance += clampIndirect(throughput * volumes.fogAlbedo * inscatter, roughVertices > 0u);
       }
       // Multiple scattering: the path scatters before reaching the surface (or
       // the sky) with probability 1 - transmittance. Direct light at that
@@ -342,6 +459,7 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
       if (ts < tSurface) {
         let p = ro + rd * ts;
         throughput *= volumes.fogAlbedo;
+        roughVertices++;
         // Sampling the phase function exactly: weight 1, pdf = phase value.
         let next = sampleHG(rd, volumes.fogG, rand2());
         lastPdf = hgPhase(dot(rd, next), volumes.fogG);
@@ -368,12 +486,14 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
         let w = select(powerHeuristic(lastPdf, sunPdf()), 1.0, lastDelta);
         env += frame.sunRadiance * (w * sky.w);
       }
-      radiance += throughput * env;
+      // Rough vertices before the one this ray left from.
+      radiance += clampIndirect(throughput * env, roughVertices > select(1u, 0u, lastDelta));
       break;
     }
 
-    let s = surfaceAt(hit, rd);
-    let mat = materials[s.mat];
+    coneWidth += coneSpread * hit.t;
+    let s = surfaceAt(hit, rd, coneWidth);
+    let mat = s.m;
 
     // Emission (one-sided).
     if (s.frontFace && maxComponent(mat.emission.rgb) > 0.0 && !(lightTraced && causticPath && lastGlass)) {
@@ -383,7 +503,7 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
         let pdfLight = s.lightPdfArea * hit.t * hit.t / cosL;
         w = powerHeuristic(lastPdf, pdfLight);
       }
-      radiance += throughput * mat.emission.rgb * w;
+      radiance += clampIndirect(throughput * mat.emission.rgb * w, roughVertices > select(1u, 0u, lastDelta));
     }
 
     let basis = basisFromNormal(s.ns);
@@ -406,12 +526,12 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
       // Rough glass samples lights directly, except where the light tracer
       // already covers the path (diffuse primary hit, then only glass).
       if (!dielectricIsDelta(mat) && !(lightTraced && causticPath)) {
-        radiance += throughput * sampleDirect(s, mat, V, toLocal, true, ior);
+        radiance += clampIndirect(throughput * sampleDirect(s, mat, V, toLocal, true, ior), roughVertices > 0u);
       }
       bs = sampleDielectric(mat, V, s.frontFace, ior);
       lastGlass = bounce > 0u;
     } else {
-      radiance += throughput * sampleDirect(s, mat, V, toLocal, false, 0.0);
+      radiance += clampIndirect(throughput * sampleDirect(s, mat, V, toLocal, false, 0.0), roughVertices > 0u);
       bs = sampleOpaque(mat, V);
       causticPath = bounce == 0u;
       lastGlass = false;
@@ -419,8 +539,13 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
     if (!bs.ok) { break; }
 
     throughput *= bs.weight;
+    // Occlusion maps stand for small-scale shadowing the geometry lacks: they
+    // dim light arriving indirectly (not the direct light sampled above).
+    if (bs.dir.z > 0.0) { throughput *= s.ao; }
+    if (!bs.delta) { coneSpread += clamp(mat.params.y * mat.params.y, 0.02, 1.0); }
     lastPdf = bs.pdf;
     lastDelta = bs.delta;
+    if (!bs.delta) { roughVertices++; }
     primary = primary && bs.delta;
     rd = fixTerminator(normalize(basis * bs.dir), s.ng, bs.dir.z < 0.0);
     // Offset to the side of the surface the new ray travels into.
@@ -565,8 +690,8 @@ fn writeGBuffer(pixel: u32, rd0: vec3f) {
       }
       return;
     }
-    let s = surfaceAt(hit, rd);
-    let mat = materials[s.mat];
+    let s = surfaceAt(hit, rd, (dist + hit.t) * pixelSpread());
+    let mat = s.m;
     let metallic = mat.params.x;
     let roughness = mat.params.y;
     let transmissive = mat.params.z * (1.0 - metallic) > 0.5;
@@ -706,10 +831,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     var c = tracePath(ro, rd);
     // Guard against NaN/Inf from degenerate geometry.
     if (!(c.x == c.x && c.y == c.y && c.z == c.z) || maxComponent(c) > 1e20) { c = vec3f(0.0); }
-    if (frame.fireflyClamp > 0.0) {
-      let m = maxComponent(c);
-      if (m > frame.fireflyClamp) { c *= frame.fireflyClamp / m; }
-    }
     sum += c;
   }
 
@@ -844,7 +965,7 @@ fn lightTrace(@builtin(global_invocation_id) gid: vec3u) {
     var ln = normalize(cross(e1, e2));
     let lns = tri.n0.xyz * (1.0 - su) + tri.n1.xyz * b1 + tri.n2.xyz * (su - b1);
     if (dot(ln, lns) < 0.0) { ln = -ln; }
-    let Le = materials[u32(tri.v0.w)].emission.rgb;
+    let Le = triangleEmission(tri, b1, su - b1);
     power = Le * (light.area * PI / (light.pmf * n * (1.0 - frame.sunPhotonProb)));
     ro = offsetRay(lp, ln);
     rd = basisFromNormal(ln) * sampleCosineHemisphere(rand2());
@@ -857,8 +978,8 @@ fn lightTrace(@builtin(global_invocation_id) gid: vec3u) {
     if (hit.tri == NO_HIT) { break; }
     // Fog: light scattered out of the beam is lost to the caustic (camera paths do not pick it up either).
     power *= fogTransmittance(ro, rd, hit.t);
-    let s = surfaceAt(hit, rd);
-    let mat = materials[s.mat];
+    let s = surfaceAt(hit, rd, 0.0);
+    let mat = s.m;
     let pT = mat.params.z * (1.0 - mat.params.x);
     if (bounces > 0u && pT < 1.0) {
       connectToCamera(s, mat, -rd, power);

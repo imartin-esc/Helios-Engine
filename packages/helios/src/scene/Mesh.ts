@@ -13,6 +13,12 @@ export class Mesh {
   scale: Vec3 = [1, 1, 1];
   visible = true;
   name: string;
+  /**
+   * Extra object-to-world matrix applied before position/rotation/scale.
+   * Loaders put a node's place in its file's hierarchy here (glTF), so the
+   * mesh can still be moved with position/rotation/scale. null = identity.
+   */
+  transform: Mat4 | null = null;
 
   constructor(geometry: Geometry, material: Material, name = 'Mesh') {
     this.geometry = geometry;
@@ -21,7 +27,8 @@ export class Mesh {
   }
 
   get matrix(): Mat4 {
-    return mat4.compose(this.position, this.rotation, this.scale);
+    const m = mat4.compose(this.position, this.rotation, this.scale);
+    return this.transform ? mat4.multiply(m, this.transform) : m;
   }
 
   setPosition(x: number, y: number, z: number): this {

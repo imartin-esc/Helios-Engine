@@ -12,8 +12,8 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - GPU timestamp queries, plus a dynamic-resolution controller that targets a frame time
 
 ## 0.3: Content pipeline
-- glTF 2.0 loader (meshes, PBR materials, transmission/IOR/emissive strength, cameras, lights)
-- Textures: base colour, metallic-roughness, normal and emissive maps (texture arrays or bindless-style atlases)
+- ~~glTF 2.0 loader (meshes, PBR materials, transmission/IOR/emissive strength, cameras)~~ (done). Next: punctual lights (with analytic lights), alpha mask/blend, animation
+- ~~Textures: base colour, metallic-roughness, normal, occlusion and emissive maps~~ (done: one shared texture array, ray-cone mip selection). Next: alpha-masked foliage (any-hit test in traversal), per-texture sizes (atlas or bindless) so one large texture does not inflate all, transmission maps, a second UV set, vertex tangents from the file
 - HDR environment maps with importance sampling
 - Two-level BVH (TLAS/BLAS) so moving objects only rebuild the top level; build in a Web Worker
 
@@ -33,5 +33,5 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - Analytic lights (point, spot, rect) alongside emissive meshes
 - Skinned/animated meshes with BVH refit
 - Clearcoat, sheen, anisotropy, subsurface (OpenPBR / glTF extensions)
-- Post stack: ~~bloom~~ and ~~screen-space god rays~~ (done). Next: image-based auto exposure (today's meters the sun and sky), lens flare, dirt, vignette, chromatic aberration
+- Post stack: ~~bloom~~, ~~screen-space god rays~~, ~~lens flare~~ and ~~vignette~~ (done). Next: image-based auto exposure (today's meters the sun and sky), lens dirt, starburst, chromatic aberration
 - Wider device support: fallbacks that avoid optional features, plus mobile presets

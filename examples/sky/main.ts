@@ -42,14 +42,14 @@ scene.add(new Mesh(sphere, chrome, 'chrome sphere').setPosition(0, 0.7, 0.2));
 scene.add(new Mesh(sphere, red, 'red sphere').setPosition(1.4, 0.7, 0.6));
 scene.add(new Mesh(createBox(0.7, 0.7, 0.7), gold, 'gold cube').setPosition(2.6, 0.55, -0.6).setRotation(0, 0.6, 0));
 
-const camera = new Camera({ position: [0.6, 1.5, 6.5], target: [0, 1.3, 0], fov: 50, autoExposure: true, godRays: 0.8 });
+const camera = new Camera({ position: [0.6, 1.5, 6.5], target: [0, 1.3, 0], fov: 50, autoExposure: true, godRays: 0.8, lensFlare: 0.4, vignette: 0.4 });
 
 const atmo = env.atmosphere!;
 let windSpeed = Math.hypot(...clouds.wind);
 const windDir = clouds.wind.map((v) => v / windSpeed) as [number, number];
 runExample({
   title: 'Sky, clouds & time of day',
-  description: 'Physically based atmosphere and volumetric clouds, with a sun that moves through a summer day. God rays and bloom around the sun; raise the fog for path-traced light shafts through the colonnade.',
+  description: 'Physically based atmosphere and volumetric clouds, with a sun that moves through a summer day. God rays, bloom and lens flare around the sun; raise the fog for path-traced light shafts through the colonnade.',
   scene,
   camera,
   quality: 'high',
@@ -134,6 +134,22 @@ runExample({
       get: () => camera.bloom,
       set: (v) => (camera.bloom = v),
       fmt: (v) => (v ? v.toFixed(3) : 'off'),
+    },
+    {
+      label: 'Lens flare',
+      info: 'Ghosts and a halo: reflections of the sun between the lens elements, mirrored through the centre of the image. Turn the camera so the sun is on screen.',
+      min: 0, max: 1.5, step: 0.05,
+      get: () => camera.lensFlare,
+      set: (v) => (camera.lensFlare = v),
+      fmt: (v) => (v ? v.toFixed(2) : 'off'),
+    },
+    {
+      label: 'Vignette',
+      info: 'The natural darkening of a lens towards the corners of the image. 1 is the cos⁴ falloff of a wide-angle lens.',
+      min: 0, max: 1, step: 0.05,
+      get: () => camera.vignette,
+      set: (v) => (camera.vignette = v),
+      fmt: (v) => (v ? v.toFixed(2) : 'off'),
     },
   ],
 }).then((engine) => engine?.onFrame((dt) => clouds.advance(dt)));

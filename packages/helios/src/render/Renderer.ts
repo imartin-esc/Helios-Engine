@@ -2,6 +2,7 @@ import type { GPUContext } from '../core/GPUContext.ts';
 import type { Scene, CompiledScene } from '../scene/Scene.ts';
 import type { Camera } from '../scene/Camera.ts';
 import { Material } from '../scene/Material.ts';
+import type { Texture } from '../scene/Texture.ts';
 import { PathTracePass } from './passes/PathTracePass.ts';
 import { TemporalPass, type ViewState } from './passes/TemporalPass.ts';
 import { DenoisePass } from './passes/DenoisePass.ts';
@@ -38,7 +39,7 @@ const AUTO_EXPOSURE_TAU = 0.35;
 /**
  * Frame orchestration:
  *   path trace (radiance + G-buffer) -> temporal reprojection/accumulation
- *   -> à-trous denoise -> post (bloom, god rays)
+ *   -> à-trous denoise -> post (bloom, god rays, lens flare)
  *   -> present (exposure, tonemap, upscale)
  *
  * The hybrid pipeline (docs/ARCHITECTURE.md) adds a raster G-buffer in front
@@ -60,6 +61,8 @@ export class Renderer {
 
   private sceneSignature = '';
   private compiled: CompiledScene | null = null;
+  private uploading = false;
+  private sceneArrived = false;
   private materialData: Float32Array<ArrayBuffer> | null = null;
   private imageSignature = '';
   private environmentSignature = '';
@@ -140,37 +143,64 @@ export class Renderer {
     }
   }
 
-  /** Upload scene changes. Returns true if the image must restart. */
+  /**
+   * Upload scene changes. Returns true if the image must restart.
+   * Large scenes upload in the background (see PathTracePass.uploadScene):
+   * the previous scene keeps rendering until the new one has arrived.
+   */
   private syncScene(scene: Scene): boolean {
-    const sig = scene.geometrySignature();
-    if (sig !== this.sceneSignature) {
-      this.compiled = scene.compile();
-      this.pathTrace.uploadScene(this.compiled);
-      this.materialData = this.compiled.materials;
+    const sig = scene.geometrySignature() + '#' + this.settings.maxTextureSize;
+    if (sig !== this.sceneSignature && !this.uploading) {
+      const compiled = scene.compile();
       this.sceneSignature = sig;
-      return true;
+      const pending = this.pathTrace.uploadScene(compiled, this.settings.maxTextureSize);
+      if (!pending) {
+        this.compiled = compiled;
+        this.materialData = compiled.materials;
+        return true;
+      }
+      this.uploading = true;
+      pending.then(
+        () => {
+          this.compiled = compiled;
+          this.materialData = compiled.materials;
+          this.sceneArrived = true;
+        },
+        (err) => console.error('Helios: scene upload failed', err),
+      ).finally(() => (this.uploading = false));
     }
+    const arrived = this.sceneArrived;
+    this.sceneArrived = false;
+    if (!this.compiled) return arrived;
     // Materials are cheap: re-serialise every frame and upload only on change.
-    const mats = this.compiled!.materialList;
+    const mats = this.compiled.materialList;
     const data = new Float32Array(mats.length * Material.GPU_FLOATS);
+    const layers = this.compiled.textureLayers;
+    let newTexture = false;
+    const layerOf = (t: Texture) => {
+      const l = layers.get(t);
+      if (l === undefined) newTexture = true;
+      return l ?? -1;
+    };
     let emissiveChanged = false;
     mats.forEach((m, i) => {
       const o = i * Material.GPU_FLOATS;
       const wasEmissive = this.materialData![o + 4] > 0 || this.materialData![o + 5] > 0 || this.materialData![o + 6] > 0;
-      m.writeGPU(data, o);
+      m.writeGPU(data, o, layerOf);
       if (wasEmissive !== m.isEmissive) emissiveChanged = true;
     });
-    if (emissiveChanged) {
-      // The light list depends on which materials emit; rebuild.
+    if (emissiveChanged || newTexture) {
+      // The light list depends on which materials emit, and a new texture
+      // needs a new texture array: rebuild (after any upload in progress).
       this.sceneSignature = '';
-      return this.syncScene(scene);
+      if (!this.uploading) return this.syncScene(scene);
     }
     if (!arraysEqual(data, this.materialData!)) {
       this.pathTrace.uploadMaterials(data);
       this.materialData = data;
       return true;
     }
-    return false;
+    return arrived;
   }
 
   /** Render one frame. Returns false if nothing was traced (already converged). */
@@ -221,7 +251,8 @@ export class Renderer {
     const pixelAngle = (2 * tanHalf) / rh;
     const spp = Math.max(1, s.samplesPerPixel | 0);
 
-    if (!converged) {
+    // Nothing to trace until the first scene has reached the GPU.
+    if (!converged && this.compiled) {
       this.pathTrace.encode(encoder, fb, {
         camera, environment: env, settings: s, frameIndex: this.frameIndex, seed: this.seed++, skyView: this.atmosphere.skyView,
         volumes: { uniforms: this.atmosphere.volumes, noise: this.atmosphere.cloudNoiseView, sampler: this.atmosphere.cloudSampler },
@@ -254,6 +285,7 @@ export class Renderer {
       bloom: camera.bloom,
       godRays: env.sunIntensity > 0 ? camera.godRays : 0,
       godRayLength: camera.godRayLength,
+      lensFlare: camera.lensFlare,
       sunDirection: env.sunDirection,
       ...basis,
       tanHalfFov: tanHalf,
@@ -268,6 +300,7 @@ export class Renderer {
       exposureEV,
       tonemap: s.tonemap,
       post,
+      vignette: camera.vignette,
     });
     this.gpu.device.queue.submit([encoder.finish()]);
     this.atmosphere.afterSubmit();
@@ -342,8 +375,10 @@ export class Renderer {
   }
 }
 
+/** Bitwise comparison (material data holds packed integers, some of which read as NaN floats). */
 function arraysEqual(a: Float32Array, b: Float32Array): boolean {
   if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  const x = new Uint32Array(a.buffer, a.byteOffset, a.length), y = new Uint32Array(b.buffer, b.byteOffset, b.length);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
   return true;
 }

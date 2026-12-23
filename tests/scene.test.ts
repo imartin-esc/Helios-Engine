@@ -30,7 +30,7 @@ test('BVH leaves cover every triangle exactly once and bounds contain them', () 
         covered[i]++;
         for (let v = 0; v < 3; v++) {
           for (let a = 0; a < 3; a++) {
-            const x = c.triangles[i * 24 + v * 4 + a];
+            const x = c.triangles[i * 28 + v * 4 + a];
             if (x < c.bvhNodes[o + a] - 1e-5 || x > c.bvhNodes[o + 4 + a] + 1e-5) violations++;
           }
         }
@@ -54,7 +54,7 @@ test('emissive triangles form a normalised light distribution', () => {
   assert.ok(Math.abs(pmfSum - 1) < 1e-5);
   assert.equal(c.lights[(c.lightCount - 1) * 4 + 2], 1, 'last CDF entry is exactly 1');
   let tagged = 0;
-  for (let i = 0; i < c.triangleCount; i++) if (c.triangles[i * 24 + 15] > 0) tagged++;
+  for (let i = 0; i < c.triangleCount; i++) if (c.triangles[i * 28 + 15] > 0) tagged++;
   assert.equal(tagged, c.lightCount, 'light pdf stored in n0.w for each emissive triangle');
 });
 
@@ -259,15 +259,18 @@ test('clouds drift with the wind', async () => {
   assert.ok(Math.abs(c.offset[0] - 2) < 1e-9 && Math.abs(c.offset[1] + 1) < 1e-9, 'm/s × s → km');
 });
 
-test('post effects: bloom and god rays do not restart accumulation; present uniforms match WGSL', async () => {
+test('post effects: bloom, god rays, lens flare and vignette do not restart accumulation; present uniforms match WGSL', async () => {
   const { Camera } = await import('../packages/helios/src/index.ts');
   const { presentWGSL } = await import('../packages/helios/src/shaders/present.wgsl.ts');
   const c = new Camera();
   const sig = c.signature();
   c.bloom = 0.2; c.godRays = 1; c.godRayLength = 0.3;
   assert.equal(c.signature(), sig, 'post effects only change presentation');
-  // PresentPass writes floats 7..9 as bloomKeep, bloomWeight, rayWeight.
+  c.lensFlare = 1; c.vignette = 0.5;
+  assert.equal(c.signature(), sig, 'lens flare and vignette only change presentation');
+  // PresentPass writes floats 7..11 as bloomKeep, bloomWeight, rayWeight, flareWeight, vignette.
   const body = presentWGSL.slice(presentWGSL.indexOf('struct PresentUniforms'), presentWGSL.indexOf('}'));
   const names = [...body.matchAll(/(\w+):\s*(vec2u|f32|u32)/g)].flatMap(([, n, t]) => (t === 'vec2u' ? [n, n] : [n]));
-  assert.deepEqual(names.slice(7, 10), ['bloomKeep', 'bloomWeight', 'rayWeight']);
+  assert.deepEqual(names.slice(7, 12), ['bloomKeep', 'bloomWeight', 'rayWeight', 'flareWeight', 'vignette']);
+  assert.equal(names.length, 12, '48-byte uniform buffer');
 });
