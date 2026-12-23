@@ -264,11 +264,34 @@ How to use this file:
   - The probe grid covers where the triangles are, so a huge ground plane
     does not spread the probes out.
   - Probes adapt to lighting changes over about 30 frames.
+- **Raster lighting** (`RenderSettings.shading: 'raster'`, on in Low;
+  `shadowMapSize`): lights the scene like a game engine, for slower GPUs. Sun
+  shadows come from cascaded shadow maps (3 cascades, stable as the camera
+  moves), bounce light from the irradiance probes with screen-space ambient
+  occlusion, and glass shows the image behind it, displaced along the
+  refracted ray and blurred by roughness (screen-space refraction). The
+  refracted ray is traced through the glass's back face to the surface it
+  really reaches, so spheres invert like lenses and objects behind glass
+  stay solid; that surface's light comes from the opaque image, or is lit
+  directly when it is hidden or off screen. Only
+  the probes, clouds, fog, smooth mirrors, lamp shadows and caustic photons
+  trace rays. Examples: a *Raster lighting* checkbox.
+  - Sponza, same resolution: error against a converged reference 0.236
+    (path-traced Low 0.221) at 24% less GPU time.
+  - Glass keeps only 3 frames of history, tightly clipped, while anything
+    moves. Its screen-space image moves with no surface, so longer history
+    showed as a second, offset copy of what is behind the glass (glass error
+    while orbiting: 0.108 → 0.053, the noise of 2–4 frames).
+  - Limits: glass blocks the sun fully in the shadow map (caustic photons add
+    the focused light back, but sunlight through large windows is lost);
+    rough reflections are soft (probes).
 - **GPU timings per pass**: `RenderStats.gpuPassMs` (milliseconds per pass
   label, from timestamp queries) and `gpuFrameMs`, when the device supports
   `timestamp-query`. The examples show the GPU time and the costliest passes.
 
 ### Changed
+
+- **Low uses raster lighting** (see Added) instead of path tracing one bounce.
 
 - **Lens flare comes only from light sources seen directly**: the sun, the
   sky and emissive surfaces the camera sees, not their reflections in mirrors

@@ -20,7 +20,7 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 ## 0.4: Hybrid renderer (tier plan in ARCHITECTURE.md)
 - ~~Raster visibility buffer for primary visibility~~ (done: G-buffer and first sample start at raster hits)
 - ~~Irradiance probe volume (DDGI-style)~~ and ~~Low / Medium / High ending paths in the probes~~ (done). Next: camera-following (scrolling/cascaded) probes for large worlds, probe relocation, partial probe updates per frame
-- Screen-space AO and reflections for Low; shadow maps as a fallback for the slowest GPUs
+- ~~Raster lighting for Low: shadow maps, screen-space AO, screen-space refraction for glass~~ (done). Next: screen-space reflections for rough surfaces, coloured shadow maps for light through windows, fewer probe updates per frame on the slowest GPUs
 - TAA / temporal upscaling
 
 ## 0.5: Ray-marched volumes

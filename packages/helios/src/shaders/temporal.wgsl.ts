@@ -61,6 +61,9 @@ fn fromYCoCg(c: vec3f) -> vec3f {
   return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
+/** Frames of history raster-lit glass keeps while anything moves. */
+const SCREEN_GLASS_HISTORY: f32 = 3.0;
+
 /** Extra denoiser tolerance for pixels with short history (see filterOut below). */
 const SHORT_HISTORY_BOOST: f32 = 16.0;
 
@@ -217,6 +220,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
+  // Raster lighting's glass shows a screen-space image of what is behind it
+  // (id remainder 4094, see PSR_SCREEN_GLASS in pathtrace.wgsl.ts). That
+  // image moves with no surface, so long reprojected history is a second,
+  // offset copy of it. While anything moves keep only a few frames (enough
+  // to calm the noise), clipped tightly below.
+  let screenGlass = mat >= 4096.0 && mat - floor(mat / 4096.0) * 4096.0 == 4094.0;
+  if (screenGlass && (params.cameraMoved != 0u || params.lightingChanged != 0u)) {
+    h0.a = min(h0.a, SCREEN_GLASS_HISTORY);
+    h1.z = min(h1.z, SCREEN_GLASS_HISTORY);
+  }
+
   // While the camera or lighting moves, clip the history's colour to the
   // range of this frame's neighbourhood (variance clipping, as in TAA): mean ±
   // 1.5 std-dev in YCoCg of the same-material pixels in 3x3. Colour matters:
@@ -272,7 +286,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
     // Views via glass are noisy (one wavelength per sample with dispersion):
     // a wider box there, or the clip would chase the noise.
-    let gamma = select(1.5, 2.5, refracted);
+    let gamma = select(select(1.5, 2.5, refracted), 1.0, screenGlass);
     let h = toYCoCg(h0.rgb);
     var cl = clamp(h, m1c - gamma * sigma, m1c + gamma * sigma);
     if (refracted) {

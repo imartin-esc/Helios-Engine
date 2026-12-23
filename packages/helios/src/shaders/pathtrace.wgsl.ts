@@ -14,6 +14,8 @@ export const PROBE_DISTANCE_TEXELS = 16;
 export const PROBE_MAX_RAYS = 256;
 /** Bytes of the ProbeGrid uniform (render/ProbeVolume.ts writes it). */
 export const PROBE_UNIFORM_SIZE = 112;
+/** Mip levels of the opaque image that rough glass blurs (raster lighting). */
+export const GLASS_MIP_LEVELS = 6;
 export const LIGHTTRACE_WORKGROUP = 64;
 /** Fixed-point scale of the caustic splat buffer (atomic u32, stochastic rounding). */
 export const CAUSTIC_SCALE = 4096;
@@ -92,6 +94,21 @@ ${commonWGSL}
 // and glass do not flare. rgba32float: the sun is brighter than f16 allows.
 @group(0) @binding(25) var directLightOut: texture_storage_2d<rgba32float, write>;
 var<private> directSeen: vec3f;
+
+// Raster lighting (see "raster lighting" below; render/passes/ShadowPass.ts).
+@group(0) @binding(26) var shadowMap: texture_depth_2d_array;
+@group(0) @binding(27) var shadowSampler: sampler_comparison;
+@group(0) @binding(28) var<uniform> cascades: ShadowCascades;
+@group(0) @binding(29) var visibilityGlass: texture_2d<u32>;
+// Opaque surface per pixel (jittered view): world position + view depth (w <= 0: sky).
+@group(0) @binding(30) var surfacePosTex: texture_2d<f32>;
+@group(0) @binding(32) var aoTex: texture_2d<f32>;
+@group(0) @binding(33) var surfacePosOut: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(35) var aoOut: texture_storage_2d<r32float, write>;
+@group(0) @binding(36) var opaqueColorOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(37) var opaqueColorTex: texture_2d<f32>;
+/** Next-event estimation leaves the sun out (raster lighting takes it from the shadow map). */
+var<private> skipSunNEE: bool = false;
 /** Next-event estimation takes all the direct light (no MIS share left for BSDF sampling): set where a path ends. */
 var<private> nextEventOnly: bool = false;
 
@@ -462,7 +479,7 @@ fn sampleDirect(s: Surface, mat: Material, V: vec3f, toLocal: mat3x3f, dielectri
     }
   }
 
-  if (sunEnabled()) {
+  if (sunEnabled() && !skipSunNEE) {
     let frameSun = basisFromNormal(frame.sunDir);
     let wi = frameSun * sampleCone(rand2(), frame.sunCosAngle);
     let Lloc = toLocal * wi;
@@ -727,6 +744,15 @@ const PSR_MAX_DEPTH: u32 = 6u;
 /** Material ids of see-through pixels: PSR_ID_BASE * (first mirror/glass material + 1) + seen material. */
 const PSR_ID_BASE: f32 = 4096.0;
 const PSR_SKY: f32 = 4095.0;
+/**
+ * Raster lighting's glass (id PSR_ID_BASE·(glass + 1) + PSR_SCREEN_GLASS):
+ * shows a screen-space image of what is behind it, which moves with no
+ * surface's motion, so the temporal pass keeps no history there while
+ * anything moves (see temporal.wgsl.ts).
+ */
+const PSR_SCREEN_GLASS: f32 = 4094.0;
+/** Set by rasterMain: the G-buffer describes glass by its own surface. */
+var<private> screenSpaceGlass: bool = false;
 
 /**
  * Focal length of a convex mirror at a hit, from how fast the vertex normals
@@ -860,6 +886,12 @@ fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
     // Glossy (rougher) metal is deliberately left out: tracking a blurry
     // reflection by the exact surface it shows splits it into hard-edged
     // patches. Its history is kept honest by variance clipping instead.
+    if (screenSpaceGlass && transmissive && firstMat < 0.0) {
+      gbuffer[o] = vec4f(s.p, hit.t * dot(rd, frame.camForward));
+      gbuffer[o + 1u] = vec4f(s.ns, PSR_ID_BASE * (f32(s.mat) + 1.0) + PSR_SCREEN_GLASS);
+      gbuffer[o + 2u] = vec4f(1.0, 1.0, 1.0, clamp(roughness * 2.0, 0.15, 1.0));
+      return;
+    }
     let mirrorLike = metallic > 0.9 && !transmissive && roughness <= PSR_MAX_ROUGHNESS;
     let sharpGlass = transmissive && roughness <= PSR_MAX_ROUGHNESS;
     dist += hit.t;
@@ -1303,6 +1335,383 @@ fn probeDistanceUpdate(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocat
     let src = probeBorderSource(b, n) - 1u;
     textureStore(probeDistanceOut, tile + b, probeTexels[src.y * n + src.x]);
   }
+}
+
+// ------------------------------------------------------------- raster lighting
+// RenderSettings.shading = 'raster': surfaces are found by rasterisation
+// (opaque and glass layers), lit by the sun through cascaded shadow maps, by
+// emitters with one traced shadow ray, and by the probes (the traced part)
+// darkened by screen-space ambient occlusion. Smooth mirrors trace their
+// reflection. Glass shows the opaque image behind it, displaced along the
+// refracted ray and blurred for rough glass (screen-space refraction).
+// Entry points, in order: rasterPrepass, rasterAO, rasterMain, (mip chain),
+// rasterGlass.
+
+/** Camera ray through this frame's anti-aliasing point of a pixel. */
+fn jitteredRay(px: vec2u) -> vec3f {
+  let res = frame.resolution;
+  let aspect = f32(res.x) / f32(res.y);
+  let ndc = (vec2f(px) + frame.jitter) / vec2f(res) * 2.0 - 1.0;
+  return normalize(frame.camForward + frame.camRight * (ndc.x * frame.tanHalfFov * aspect) - frame.camUp * (ndc.y * frame.tanHalfFov));
+}
+
+/** Where a world point appears in the image, in [0, 1]² (outside = off screen; z <= 0 = behind). */
+fn projectToScreen(p: vec3f) -> vec3f {
+  let d = p - frame.camPos;
+  let z = dot(d, frame.camForward);
+  let aspect = f32(frame.resolution.x) / f32(frame.resolution.y);
+  let x = dot(d, frame.camRight) / (max(z, 1e-6) * frame.tanHalfFov * aspect);
+  let y = dot(d, frame.camUp) / (max(z, 1e-6) * frame.tanHalfFov);
+  return vec3f((x + 1.0) * 0.5, (1.0 - y) * 0.5, z);
+}
+
+fn sunSolidAngle() -> f32 {
+  return TWO_PI * (1.0 - frame.sunCosAngle);
+}
+
+const SHADOW_TAPS: u32 = 8u;
+
+/**
+ * Fraction of the sun visible from p (1 = lit), from the shadow-map cascade
+ * covering p's view depth: 8 rotated Poisson taps, each a 2×2 hardware PCF,
+ * a little over 3 texels wide. Points beyond the last cascade are lit.
+ */
+fn sunShadow(p: vec3f, ng: vec3f) -> f32 {
+  if (cascades.enabled == 0u) { return 1.0; }
+  let depth = dot(p - frame.camPos, frame.camForward);
+  var c = 0u;
+  while (c + 1u < cascades.count && depth > cascades.splits[c]) { c++; }
+  if (depth > cascades.splits[cascades.count - 1u]) { return 1.0; }
+  // Push the lookup off the surface towards the sun (normal offset), so a
+  // surface does not shadow itself.
+  let n = select(-ng, ng, dot(ng, frame.sunDir) >= 0.0);
+  let q = vec4f(p + n * (cascades.texelWorld[c] * 1.5), 1.0);
+  let uv = vec2f(dot(cascades.rows[c * 3u], q), dot(cascades.rows[c * 3u + 1u], q));
+  let z = dot(cascades.rows[c * 3u + 2u], q);
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || z > 1.0) { return 1.0; }
+  let a = rand() * TWO_PI;
+  let rot = mat2x2f(cos(a), sin(a), -sin(a), cos(a));
+  let texel = 1.0 / f32(cascades.size);
+  var lit = 0.0;
+  for (var k = 0u; k < SHADOW_TAPS; k++) {
+    // Vogel disk: evenly spread taps.
+    let r = sqrt((f32(k) + 0.5) / f32(SHADOW_TAPS)) * 1.6;
+    let th = f32(k) * 2.39996323;
+    let o = rot * vec2f(cos(th), sin(th)) * r * texel;
+    lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + o, i32(c), z);
+  }
+  return lit / f32(SHADOW_TAPS);
+}
+
+/** Lit surface: sun (shadow map), emitters (one traced shadow ray), bounce light (probes × ambient occlusion). */
+fn shadeRaster(s: Surface, mat: Material, rd: vec3f, ao: f32, includeIndirect: bool) -> vec3f {
+  let basis = basisFromNormal(s.ns);
+  let toLocal = transpose(basis);
+  let V = toLocal * (-rd);
+  var L = vec3f(0.0);
+  if (s.frontFace) { L += mat.emission.rgb; }
+  if (sunEnabled()) {
+    let wi = frame.sunDir;
+    let Lloc = toLocal * wi;
+    if (Lloc.z > 0.0 && dot(wi, s.ng) > 0.0) {
+      let e = evalOpaque(mat, V, Lloc);
+      let vis = sunShadow(s.p, s.ng);
+      if (vis > 0.0) {
+        L += frame.sunRadiance * e.f * (sunSolidAngle() * Lloc.z * vis * sunVolumeTransmittance(offsetRay(s.p, s.ng), wi));
+      }
+    }
+  }
+  if (frame.numLights > 0u) {
+    nextEventOnly = true;
+    skipSunNEE = true;
+    L += sampleDirect(s, mat, V, toLocal, false, 0.0);
+    skipSunNEE = false;
+    nextEventOnly = false;
+  }
+  if (includeIndirect) { L += probeTerm(s, mat, -rd) * ao; }
+  return L;
+}
+
+fn isMirror(mat: Material) -> bool {
+  return mat.params.x > 0.9 && mat.params.y <= PSR_MAX_ROUGHNESS && mat.params.z * (1.0 - mat.params.x) <= 0.5;
+}
+
+fn isGlass(mat: Material) -> bool {
+  return mat.params.z * (1.0 - mat.params.x) > 0.5;
+}
+
+/** Sky (and clouds) seen along rd, plus the sun disk when 'withSun'. */
+fn rasterSky(ro: vec3f, rd: vec3f, primary: bool, withSun: bool) -> vec3f {
+  let sky = skyWithClouds(ro, rd, primary);
+  var c = sky.rgb;
+  if (withSun && sunEnabled() && dot(rd, frame.sunDir) >= frame.sunCosAngle) { c += frame.sunRadiance * sky.w; }
+  return c;
+}
+
+/**
+ * Radiance along a camera ray that hit 'first': lit raster-style, following
+ * smooth mirrors (traced, up to 3) and passing straight through glass seen in
+ * them. The mirror's own sun glint comes from its BSDF, so the reflected sky
+ * leaves the sun disk out.
+ */
+fn rasterRadiance(first: Hit, rdIn: vec3f, ao: f32) -> vec3f {
+  var hit = first;
+  var rd = rdIn;
+  var throughput = vec3f(1.0);
+  var out = vec3f(0.0);
+  for (var depth = 0u; depth < 4u; depth++) {
+    if (hit.tri == NO_HIT) {
+      out += throughput * rasterSky(frame.camPos, rd, depth == 0u, depth == 0u);
+      if (depth == 0u) { directSeen = out; }
+      break;
+    }
+    let s = surfaceAt(hit, rd, hit.t * pixelSpread());
+    let mat = s.m;
+    if (depth == 0u && s.frontFace) { directSeen = mat.emission.rgb; }
+    if (depth < 3u && isMirror(mat)) {
+      out += throughput * shadeRaster(s, mat, rd, 1.0, false);
+      let cosI = max(dot(-rd, s.ns), 0.0);
+      throughput *= fresnelSchlick(mix(vec3f(0.04), mat.baseColor.rgb, mat.params.x), cosI);
+      rd = reflect(rd, s.ns);
+      hit = traceClosest(offsetRay(s.p, s.ng), rd, FAR);
+      continue;
+    }
+    if (depth > 0u && depth < 3u && isGlass(mat)) {
+      throughput *= mat.baseColor.rgb;
+      hit = traceClosest(offsetRay(s.p, -s.ng), rd, FAR);
+      continue;
+    }
+    out += throughput * shadeRaster(s, mat, rd, select(1.0, ao, depth == 0u), true);
+    break;
+  }
+  return out;
+}
+
+@compute @workgroup_size(${PATHTRACE_WORKGROUP}, ${PATHTRACE_WORKGROUP})
+fn rasterPrepass(@builtin(global_invocation_id) gid: vec3u) {
+  if (any(gid.xy >= frame.resolution)) { return; }
+  let rd = jitteredRay(gid.xy);
+  let hit = primaryHit(textureLoad(visibilityJittered, gid.xy, 0).x, frame.camPos, rd);
+  if (hit.tri == NO_HIT) {
+    textureStore(surfacePosOut, gid.xy, vec4f(0.0, 0.0, 0.0, -1.0));
+    return;
+  }
+  textureStore(surfacePosOut, gid.xy, vec4f(frame.camPos + rd * hit.t, hit.t * dot(rd, frame.camForward)));
+}
+
+/** World radius of the ambient occlusion: small-scale shadowing finer than the probes resolve. */
+fn aoRadius() -> f32 {
+  let sp = probes.spacing;
+  return clamp(0.35 * min(sp.x, min(sp.y, sp.z)), 0.05, 2.0);
+}
+
+const AO_DIRECTIONS: u32 = 4u;
+const AO_STEPS: u32 = 4u;
+
+/**
+ * Screen-space ambient occlusion: how much of the hemisphere above a pixel
+ * nearby geometry (other pixels within aoRadius) blocks, cosine weighted.
+ * 4 directions × 4 steps, rotated per pixel and frame; temporal accumulation
+ * averages the noise.
+ */
+@compute @workgroup_size(${PATHTRACE_WORKGROUP}, ${PATHTRACE_WORKGROUP})
+fn rasterAO(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.resolution;
+  if (any(gid.xy >= res)) { return; }
+  rngState = pcgHash((gid.y * res.x + gid.x) ^ pcgHash(frame.seed * 0x68e31da4u + 7u));
+  let P = textureLoad(surfacePosTex, gid.xy, 0);
+  if (P.w <= 0.0) { textureStore(aoOut, gid.xy, vec4f(1.0)); return; }
+  // The pixel's own normal: interpolated from its triangle, facing the camera.
+  let rd = jitteredRay(gid.xy);
+  let hit = primaryHit(textureLoad(visibilityJittered, gid.xy, 0).x, frame.camPos, rd);
+  if (hit.tri == NO_HIT) { textureStore(aoOut, gid.xy, vec4f(1.0)); return; }
+  let tri = triangles[hit.tri];
+  var n = normalize(tri.n0.xyz * (1.0 - hit.u - hit.v) + tri.n1.xyz * hit.u + tri.n2.xyz * hit.v);
+  if (dot(n, rd) > 0.0) { n = -n; }
+  let R = aoRadius();
+  let screenR = min(R / (P.w * pixelSpread()), 48.0);
+  if (screenR < 1.0) { textureStore(aoOut, gid.xy, vec4f(1.0)); return; }
+  let a0 = randWhite() * TWO_PI;
+  var occlusion = 0.0;
+  for (var d = 0u; d < AO_DIRECTIONS; d++) {
+    let a = a0 + f32(d) * (TWO_PI / f32(AO_DIRECTIONS));
+    let dir = vec2f(cos(a), sin(a));
+    for (var k = 0u; k < AO_STEPS; k++) {
+      let r = screenR * (f32(k) + randWhite()) / f32(AO_STEPS);
+      let q = vec2i(vec2f(gid.xy) + 0.5 + dir * max(r, 1.0));
+      if (any(q < vec2i(0)) || any(q >= vec2i(res))) { continue; }
+      let Q = textureLoad(surfacePosTex, vec2u(q), 0);
+      if (Q.w <= 0.0) { continue; }
+      let v = Q.xyz - P.xyz;
+      let dist = length(v);
+      if (dist < 1e-4) { continue; }
+      let c = max(0.0, dot(n, v) / dist - 0.1);
+      let fall = max(0.0, 1.0 - dist * dist / (R * R));
+      occlusion += c * fall;
+    }
+  }
+  let ao = clamp(1.0 - 1.5 * occlusion / f32(AO_DIRECTIONS * AO_STEPS), 0.0, 1.0);
+  textureStore(aoOut, gid.xy, vec4f(ao));
+}
+
+@compute @workgroup_size(${PATHTRACE_WORKGROUP}, ${PATHTRACE_WORKGROUP})
+fn rasterMain(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.resolution;
+  if (any(gid.xy >= res)) { return; }
+  let pixel = gid.y * res.x + gid.x;
+  rngState = pcgHash(pixel ^ pcgHash(frame.frameIndex * 9781u + frame.seed * 6271u));
+  let aspect = f32(res.x) / f32(res.y);
+  let centre = (vec2f(gid.xy) + 0.5) / vec2f(res) * 2.0 - 1.0;
+  screenSpaceGlass = true;
+  writeGBuffer(pixel, normalize(
+    frame.camForward
+    + frame.camRight * (centre.x * frame.tanHalfFov * aspect)
+    - frame.camUp * (centre.y * frame.tanHalfFov)),
+    textureLoad(visibilityCentre, gid.xy, 0).x);
+
+  beginBlueNoiseSample(gid.xy, 0u);
+  let rd = jitteredRay(gid.xy);
+  let hit = primaryHit(textureLoad(visibilityJittered, gid.xy, 0).x, frame.camPos, rd);
+  directSeen = vec3f(0.0);
+  var L = rasterRadiance(hit, rd, textureLoad(aoTex, gid.xy, 0).x);
+
+  if (volumes.fogOn != 0u) {
+    // Fog: transmittance to the surface plus light scattered once on the way,
+    // the sun's visibility from the shadow map, lamps by the path tracer's
+    // segment estimate.
+    let ro = frame.camPos;
+    let tSurface = select(hit.t, FAR, hit.tri == NO_HIT);
+    let tFar = fogTransmittance(ro, rd, tSurface);
+    if (tFar < 1.0) {
+      var inscatter = fogLightsSegment(ro, rd, tSurface);
+      let tn = fogSampleDistance(ro, rd, rand() * (1.0 - tFar), tSurface);
+      if (tn < tSurface && sunEnabled()) {
+        let ps = ro + rd * tn;
+        let vis = sunShadow(ps, frame.sunDir) * sunVolumeTransmittance(ps, frame.sunDir);
+        inscatter += (1.0 - tFar) * frame.sunRadiance * (sunSolidAngle() * hgPhase(dot(rd, frame.sunDir), volumes.fogG) * vis);
+      }
+      L = L * tFar + volumes.fogAlbedo * inscatter;
+      directSeen *= tFar;
+    }
+  }
+  if (!(L.x == L.x && L.y == L.y && L.z == L.z) || maxComponent(L) > 1e20) { L = vec3f(0.0); }
+  if (frame.photonCount > 0u) {
+    L += vec3f(
+      f32(atomicLoad(&caustic[pixel * 3u])),
+      f32(atomicLoad(&caustic[pixel * 3u + 1u])),
+      f32(atomicLoad(&caustic[pixel * 3u + 2u]))) / CAUSTIC_SCALE;
+  }
+  textureStore(directLightOut, gid.xy, vec4f(directSeen, 1.0));
+  textureStore(opaqueColorOut, gid.xy, vec4f(min(L, vec3f(60000.0)), 1.0));
+  current[pixel] = vec4f(L, 1.0);
+}
+
+/** Mip levels of the opaque image available to rough glass. */
+const GLASS_MIPS: f32 = ${GLASS_MIP_LEVELS - 1}.0;
+
+/**
+ * Glass over the opaque image: the light behind, read where the refracted
+ * ray lands (the opaque surface's distance along it), from a blurrier mip
+ * the rougher the glass; plus the reflection (traced on smooth glass, probes
+ * on rough) and the sun's highlight, weighted by Fresnel.
+ */
+@compute @workgroup_size(${PATHTRACE_WORKGROUP}, ${PATHTRACE_WORKGROUP})
+fn rasterGlass(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.resolution;
+  if (any(gid.xy >= res)) { return; }
+  let vis = textureLoad(visibilityGlass, gid.xy, 0).x;
+  if (vis == 0u) { return; }
+  let pixel = gid.y * res.x + gid.x;
+  rngState = pcgHash(pixel ^ pcgHash(frame.frameIndex * 0x2c1b3c6du + frame.seed));
+  let rd = jitteredRay(gid.xy);
+  let hit = primaryHit(vis, frame.camPos, rd);
+  if (hit.tri == NO_HIT) { return; }
+  let s = surfaceAt(hit, rd, hit.t * pixelSpread());
+  let mat = s.m;
+  let rough = mat.params.y;
+  let eta = select(mat.params.w, 1.0 / mat.params.w, s.frontFace);
+  let cosI = max(dot(-rd, s.ns), 1e-4);
+  var F = fresnelDielectric(cosI, eta);
+  let T = refract(rd, s.ns, eta);
+  if (dot(T, T) == 0.0) { F = 1.0; }
+
+  var transmitted = vec3f(0.0);
+  if (F < 1.0) {
+    let lod = clamp(rough * 10.0, 0.0, GLASS_MIPS);
+    // Follow the refracted ray through the glass: bent at the front, bent
+    // again at the back face (so a sphere flips the image like a lens), then
+    // traced to the surface it really reaches. A pane with no back face (a
+    // single sheet) is bent once.
+    var dir = normalize(T);
+    var ro = offsetRay(s.p, -s.ng);
+    var far = traceClosest(ro, dir, FAR);
+    var depthSoFar = hit.t;
+    if (far.tri != NO_HIT) {
+      let bs = surfaceAt(far, dir, (depthSoFar + far.t) * pixelSpread());
+      if (isGlass(bs.m)) {
+        let out = refract(dir, bs.ns, select(bs.m.params.w, 1.0 / bs.m.params.w, bs.frontFace));
+        dir = select(reflect(dir, bs.ns), normalize(out), dot(out, out) > 0.0);
+        ro = offsetRay(bs.p, select(-bs.ng, bs.ng, dot(dir, bs.ng) > 0.0));
+        depthSoFar += far.t;
+        far = traceClosest(ro, dir, FAR);
+      }
+    }
+    if (far.tri == NO_HIT) {
+      transmitted = rasterSky(ro, dir, false, false);
+    } else {
+      // Read the surface from the opaque image where it appears on screen
+      // (blurred for rough glass), if it is the surface shown there; hidden
+      // or off screen, light it directly.
+      let hp = ro + dir * far.t;
+      let landing = projectToScreen(hp);
+      var found = false;
+      if (landing.z > 0.0 && all(landing.xy >= vec2f(0.0)) && all(landing.xy < vec2f(1.0))) {
+        let seen = textureLoad(surfacePosTex, vec2u(landing.xy * vec2f(res)), 0);
+        let tol = landing.z * (4.0 * pixelSpread() + 0.005);
+        if (seen.w > 0.0 && distance(seen.xyz, hp) < tol) {
+          transmitted = textureSampleLevel(opaqueColorTex, probeSampler, landing.xy, lod).rgb;
+          found = true;
+        }
+      }
+      if (!found) {
+        let hs = surfaceAt(far, dir, (depthSoFar + far.t) * pixelSpread());
+        transmitted = shadeRaster(hs, hs.m, dir, 1.0, true);
+      }
+    }
+  }
+
+  var reflected: vec3f;
+  let R = reflect(rd, s.ns);
+  if (rough <= PSR_MAX_ROUGHNESS) {
+    let h = traceClosest(offsetRay(s.p, s.ng), R, FAR);
+    if (h.tri == NO_HIT) {
+      reflected = rasterSky(s.p, R, false, false);
+    } else {
+      let hs = surfaceAt(h, R, (hit.t + h.t) * pixelSpread());
+      reflected = shadeRaster(hs, hs.m, R, 1.0, true);
+    }
+  } else {
+    reflected = probeIrradiance(s.p, s.ns, -rd, R);
+  }
+
+  // The sun's highlight on the glass: a dielectric specular lobe.
+  var glint = vec3f(0.0);
+  if (sunEnabled()) {
+    var spec = mat;
+    spec.params.x = 1.0;
+    spec.baseColor = vec4f(vec3f(dielectricF0(mat.params.w)), 1.0);
+    let toLocal = transpose(basisFromNormal(s.ns));
+    let Lloc = toLocal * frame.sunDir;
+    if (Lloc.z > 0.0) {
+      let e = evalOpaque(spec, toLocal * (-rd), Lloc);
+      glint = frame.sunRadiance * e.f * (sunSolidAngle() * Lloc.z * sunShadow(s.p, s.ng) * sunVolumeTransmittance(offsetRay(s.p, s.ng), frame.sunDir));
+    }
+  }
+
+  let L = transmitted * mat.baseColor.rgb * (1.0 - F) + reflected * F + glint;
+  current[pixel] = vec4f(select(vec3f(0.0), L, L == L), 1.0);
+  // Light seen through or in glass is not a direct source: no lens flare from it.
+  textureStore(directLightOut, gid.xy, vec4f(0.0, 0.0, 0.0, 1.0));
 }
 
 // ------------------------------------------------------------- light tracing

@@ -129,6 +129,8 @@ const INFO = {
     'Spread the random numbers of neighbouring pixels evenly (blue noise) instead of independently (white noise). Each frame has the same amount of noise, but finer grained, so it looks smoother and the denoiser cleans it up better, especially while moving. Turn it off to compare.',
   giProbes:
     'Irradiance probes: a grid of points around the scene that keep tracing rays and remember the light bouncing around them. Paths that reach Max bounces take the rest of their light from the probes instead of going dark, so Low and Medium trace only 1–2 bounces and rooms are still lit. Glass and mirrors do not use up bounces when probes are on. Off = pure path tracing (Ultra).',
+  rasterLighting:
+    'Light the scene like a game engine instead of path tracing it (on in Low): sun shadows from shadow maps, bounce light from the probes with screen-space ambient occlusion, and glass that shows the image behind it bent and blurred. Only the probes, clouds, fog, mirrors and lamp shadows trace rays. Much cheaper on slow GPUs, less exact.',
   rasterPrimary:
     'Find the surface each pixel sees first with the GPU rasteriser instead of a traced ray, then trace the light from there (the first step towards the hybrid renderer). Same image, slightly faster; the GPU line below shows the time per pass. Turn it off to compare.',
   reproject:
@@ -258,11 +260,17 @@ function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement
   raster.checked = engine.settings.primaryVisibility === 'raster';
   raster.addEventListener('change', () => (engine.settings.primaryVisibility = raster.checked ? 'raster' : 'traced'));
   refreshers.push(() => (raster.checked = engine.settings.primaryVisibility === 'raster'));
+  const rasterLit = document.createElement('input');
+  rasterLit.type = 'checkbox';
+  rasterLit.checked = engine.settings.shading === 'raster';
+  rasterLit.addEventListener('change', () => (engine.settings.shading = rasterLit.checked ? 'raster' : 'path'));
+  refreshers.push(() => (rasterLit.checked = engine.settings.shading === 'raster'));
   top.append(
     controlRow('Quality', INFO.quality, quality),
     controlRow('Temporal reprojection', INFO.reproject, reproject),
     controlRow('Blue noise', INFO.blueNoise, blue),
     controlRow('Raster primary', INFO.rasterPrimary, raster),
+    controlRow('Raster lighting', INFO.rasterLighting, rasterLit),
   );
   if (opts.dayCycle) {
     const auto = document.createElement('input');

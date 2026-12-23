@@ -200,3 +200,36 @@ test('probes: a huge ground plane does not stretch the probe box', async () => {
     assert.ok(b[a] <= -1 && b[a + 3] >= 0.8, `covers the model: ${b[a]} .. ${b[a + 3]}`);
   }
 });
+
+test('raster lighting: shadow cascades cover the view and move in whole texels', async () => {
+  const { fitCascades, SHADOW_CASCADES, SHADOW_UNIFORM_SIZE } = await import('../packages/helios/src/render/passes/ShadowPass.ts');
+  assert.equal(SHADOW_UNIFORM_SIZE, (12 + 3) * 16, 'ShadowCascades: 12 rows, splits, texelWorld, 4 u32');
+  const cam = { position: [0, 2, 0] as [number, number, number], right: [1, 0, 0] as [number, number, number], up: [0, 1, 0] as [number, number, number], forward: [0, 0, -1] as [number, number, number], tanHalfFov: Math.tan(Math.PI / 6), aspect: 16 / 9 };
+  const sun: [number, number, number] = [0.3, 0.8, 0.2];
+  const size = 1024;
+  const fit = fitCascades(cam, sun, [-200, -1, -200], [200, 20, 200], 60, size);
+  assert.equal(fit.splits.length, SHADOW_CASCADES);
+  assert.ok(Math.abs(fit.splits[SHADOW_CASCADES - 1] - 60) < 1e-6);
+  const map = (c: number, p: number[]) => [0, 1, 2].map((r) => {
+    const o = c * 12 + r * 4;
+    return fit.rows[o] * p[0] + fit.rows[o + 1] * p[1] + fit.rows[o + 2] * p[2] + fit.rows[o + 3];
+  });
+  // Corners of each cascade's slice land inside its map, with depth in [0, 1].
+  let near = 0.05;
+  for (let c = 0; c < SHADOW_CASCADES; c++) {
+    for (const z of [near, fit.splits[c]]) for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+      const p = [sx * z * cam.tanHalfFov * cam.aspect, 2 + sy * z * cam.tanHalfFov, -z];
+      const [u, v, d] = map(c, p);
+      assert.ok(u >= 0 && u <= 1 && v >= 0 && v <= 1 && d >= 0 && d <= 1, `cascade ${c}: ${u}, ${v}, ${d}`);
+    }
+    near = fit.splits[c];
+  }
+  // A small camera move shifts the maps by whole texels only (no shimmering).
+  const moved = fitCascades({ ...cam, position: [0.0137, 2, -0.021] }, sun, [-200, -1, -200], [200, 20, 200], 60, size);
+  for (let c = 0; c < SHADOW_CASCADES; c++) {
+    for (const r of [0, 1]) {
+      const shift = (moved.rows[c * 12 + r * 4 + 3] - fit.rows[c * 12 + r * 4 + 3]) * size;
+      assert.ok(Math.abs(shift - Math.round(shift)) < 1e-3, `cascade ${c} row ${r}: ${shift} texels`);
+    }
+  }
+});

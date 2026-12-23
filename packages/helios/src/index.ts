@@ -13,6 +13,7 @@ export {
   presetSettings,
   type QualityPreset,
   type PrimaryVisibility,
+  type Shading,
   type RenderSettings,
   type Tonemap,
 } from './render/RenderSettings.ts';

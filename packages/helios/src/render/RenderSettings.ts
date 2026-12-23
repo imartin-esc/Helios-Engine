@@ -1,5 +1,6 @@
 export type Tonemap = 'none' | 'aces' | 'reinhard';
 export type PrimaryVisibility = 'raster' | 'traced';
+export type Shading = 'path' | 'raster';
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
 export interface RenderSettings {
@@ -84,6 +85,19 @@ export interface RenderSettings {
   giProbes: number;
   /** Rays each probe traces per frame (16–256). More = less flicker, slower. */
   probeRays: number;
+  /**
+   * How surfaces are lit. 'path': path traced (with probes ending long paths
+   * when giProbes > 0). 'raster': raster lighting for slow GPUs. The sun casts
+   * shadows through cascaded shadow maps, bounce light comes from the probes
+   * (always on in this mode) with screen-space ambient occlusion, glass shows
+   * the image behind it displaced and blurred (screen-space refraction), and
+   * only mirrors, lamps' shadows, the probes, clouds and fog trace rays.
+   * Faster, less exact: no caustics through anything but the photon splats,
+   * glass refraction is approximate, and bounce light is soft.
+   */
+  shading: Shading;
+  /** Shadow-map size per cascade (raster shading), in texels. */
+  shadowMapSize: number;
   /** Cap on device pixel ratio when sizing the canvas backing store. */
   maxPixelRatio: number;
 }
@@ -109,6 +123,8 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     primaryVisibility: 'raster',
     giProbes: 2048,
     probeRays: 64,
+    shading: 'raster',
+    shadowMapSize: 1024,
     maxPixelRatio: 1,
   },
   medium: {
@@ -131,6 +147,8 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     primaryVisibility: 'raster',
     giProbes: 4096,
     probeRays: 64,
+    shading: 'path',
+    shadowMapSize: 2048,
     maxPixelRatio: 1,
   },
   high: {
@@ -153,6 +171,8 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     primaryVisibility: 'raster',
     giProbes: 4096,
     probeRays: 128,
+    shading: 'path',
+    shadowMapSize: 2048,
     maxPixelRatio: 1.5,
   },
   ultra: {
@@ -177,6 +197,8 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     primaryVisibility: 'raster',
     giProbes: 0,
     probeRays: 128,
+    shading: 'path',
+    shadowMapSize: 2048,
     maxPixelRatio: 2,
   },
 };
@@ -192,5 +214,5 @@ export function postSignature(s: RenderSettings): string {
 
 /** Settings that change the converged image (and therefore restart accumulation). */
 export function settingsSignature(s: RenderSettings): string {
-  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing, s.cloudSteps, s.giProbes].join(',');
+  return [s.resolutionScale, s.maxBounces, s.russianRouletteDepth, s.fireflyClamp, s.causticPhotons > 0, s.antialiasing, s.cloudSteps, s.giProbes, s.shading].join(',');
 }

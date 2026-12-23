@@ -24,16 +24,19 @@ export class VisibilityPass {
   private readonly uniforms: GPUBuffer[];
   private readonly data = new Float32Array(20);
   private depth: GPUTexture | null = null;
+  private depthView: GPUTextureView | null = null;
   private bindGroups: GPUBindGroup[] = [];
   private boundKey = '';
   centre: VisibilityTarget | null = null;
   jittered: VisibilityTarget | null = null;
+  /** Raster lighting: the nearest glass in front of the opaque scene (jittered view); 0 = none. */
+  glass: VisibilityTarget | null = null;
   /** Changes whenever the targets are recreated (for bind-group caching). */
   generation = 0;
 
   constructor(device: GPUDevice) {
     this.device = device;
-    this.uniforms = [0, 1].map((i) => device.createBuffer({ label: `visibility-uniforms-${i}`, size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    this.uniforms = [0, 1, 2].map((i) => device.createBuffer({ label: `visibility-uniforms-${i}`, size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   }
 
   async init(): Promise<void> {
@@ -56,7 +59,9 @@ export class VisibilityPass {
     this.depth?.destroy();
     this.centre?.texture.destroy();
     this.jittered?.texture.destroy();
+    this.glass?.texture.destroy();
     this.depth = this.device.createTexture({ label: 'visibility-depth', size: [width, height], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    this.depthView = this.depth.createView();
     const target = (label: string): VisibilityTarget => {
       const texture = this.device.createTexture({
         label, size: [width, height], format: 'r32uint',
@@ -66,23 +71,26 @@ export class VisibilityPass {
     };
     this.centre = target('visibility-centre');
     this.jittered = target('visibility-jittered');
+    this.glass = target('visibility-glass');
     this.generation++;
   }
 
   /**
-   * Draw both views. `jitter` is the anti-aliasing sample position within the
+   * Draw the views. `jitter` is the anti-aliasing sample position within the
    * pixel, in pixels from its top-left corner (0.5, 0.5 = centre), matching
-   * the path tracer's `jitter`.
+   * the path tracer's `jitter`. With `layered` (raster lighting) the jittered
+   * view holds only opaque surfaces and the glass layer the nearest glass in
+   * front of them; otherwise the jittered view holds everything.
    */
-  encode(encoder: GPUCommandEncoder, triangles: GPUBuffer, triangleCount: number, camera: Camera, width: number, height: number, jitter: [number, number]): void {
+  encode(encoder: GPUCommandEncoder, triangles: GPUBuffer, materials: GPUBuffer, triangleCount: number, camera: Camera, width: number, height: number, jitter: [number, number], layered: boolean): void {
     if (!this.pipeline) return;
     this.ensureTargets(width, height);
-    const key = bufferKey(triangles) + '|' + this.generation;
+    const key = bufferKey(triangles, materials) + '|' + this.generation;
     if (key !== this.boundKey) {
       this.bindGroups = this.uniforms.map((buffer) => this.device.createBindGroup({
         label: 'visibility-bg',
         layout: this.pipeline!.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer } }, { binding: 1, resource: { buffer: triangles } }],
+        entries: [{ binding: 0, resource: { buffer } }, { binding: 1, resource: { buffer: triangles } }, { binding: 2, resource: { buffer: materials } }],
       }));
       this.boundKey = key;
     }
@@ -90,26 +98,33 @@ export class VisibilityPass {
     const tanHalf = Math.tan((camera.fov * Math.PI) / 360);
     const aspect = width / height;
     const d = this.data;
+    const u = new Uint32Array(d.buffer);
     d.set(camera.position, 0); d[3] = NEAR;
     d.set(right, 4); d[7] = 1 / (tanHalf * aspect);
     d.set(up, 8); d[11] = 1 / tanHalf;
-    d.set(forward, 12); d[15] = 0;
-    const views: [VisibilityTarget, number, number][] = [
-      [this.centre!, 0, 0],
-      // Moving the sample point by +j pixels = moving the image by -j pixels (clip y points up, pixel y down).
-      [this.jittered!, (-(jitter[0] - 0.5) * 2) / width, ((jitter[1] - 0.5) * 2) / height],
+    d.set(forward, 12);
+    // Moving the sample point by +j pixels = moving the image by -j pixels (clip y points up, pixel y down).
+    const jx = (-(jitter[0] - 0.5) * 2) / width, jy = ((jitter[1] - 0.5) * 2) / height;
+    const views: { target: VisibilityTarget; ox: number; oy: number; layers: number; keepDepth: boolean; loadDepth: boolean }[] = [
+      { target: this.jittered!, ox: jx, oy: jy, layers: layered ? 1 : 3, keepDepth: layered, loadDepth: false },
+      { target: this.glass!, ox: jx, oy: jy, layers: layered ? 2 : 0, keepDepth: false, loadDepth: true },
+      { target: this.centre!, ox: 0, oy: 0, layers: 3, keepDepth: false, loadDepth: false },
     ];
-    views.forEach(([target, ox, oy], i) => {
-      d[16] = ox; d[17] = oy;
+    views.forEach((v, i) => {
+      d[16] = v.ox; d[17] = v.oy; u[15] = v.layers;
       this.device.queue.writeBuffer(this.uniforms[i], 0, d);
       const pass = encoder.beginRenderPass({
         label: 'visibility',
-        colorAttachments: [{ view: target.view, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
-        depthStencilAttachment: { view: this.depth!.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+        colorAttachments: [{ view: v.target.view, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+        depthStencilAttachment: {
+          view: this.depthView!,
+          depthClearValue: 0, depthLoadOp: v.loadDepth ? 'load' : 'clear', depthStoreOp: v.keepDepth ? 'store' : 'discard',
+        },
       });
       pass.setPipeline(this.pipeline!);
       pass.setBindGroup(0, this.bindGroups[i]);
-      if (triangleCount > 0) pass.draw(triangleCount * 3);
+      // Glass layer outside raster lighting: just cleared (0 = no glass).
+      if (triangleCount > 0 && v.layers !== 0) pass.draw(triangleCount * 3);
       pass.end();
     });
   }
@@ -119,5 +134,6 @@ export class VisibilityPass {
     this.depth?.destroy();
     this.centre?.texture.destroy();
     this.jittered?.texture.destroy();
+    this.glass?.texture.destroy();
   }
 }

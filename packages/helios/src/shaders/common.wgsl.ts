@@ -8,6 +8,7 @@
  *   - Light          -> scene/Scene.ts (LIGHT_FLOATS)
  *   - Atmosphere     -> scene/Atmosphere.ts (writeGPU); defined in shaders/atmosphere.wgsl.ts
  *   - ProbeGrid      -> render/ProbeVolume.ts (beginFrame; PROBE_UNIFORM_SIZE bytes)
+ *   - ShadowCascades -> render/passes/ShadowPass.ts (fit; SHADOW_UNIFORM_SIZE bytes)
  *   - VisibilityUniforms -> render/passes/VisibilityPass.ts (encode); defined in shaders/visibility.wgsl.ts
  */
 export const commonWGSL = /* wgsl */ `
@@ -72,6 +73,16 @@ struct ProbeGrid {
   counts: vec3u,  enabled: u32,
   rot0: vec4f, rot1: vec4f, rot2: vec4f,   // this frame's random rotation of the ray set (columns)
   maxDistance: f32, tileCols: u32, reset: u32, pad0: u32,
+}
+
+// Sun shadow map cascades (render/passes/ShadowPass.ts). For cascade c, rows
+// 3c..3c+2 map a world point (p, 1) to shadow-map u, v and depth in [0, 1]
+// (0 = towards the sun).
+struct ShadowCascades {
+  rows: array<vec4f, 12>,
+  splits: vec4f,       // far view depth of each cascade
+  texelWorld: vec4f,   // world size of one texel per cascade
+  count: u32, enabled: u32, size: u32, pad0: u32,
 }
 
 struct Light {

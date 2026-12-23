@@ -8,6 +8,8 @@ import { createComputePipeline, bufferKey } from '../gpuUtil.ts';
 import { TextureArrayBuilder, type TextureArray } from '../TextureArray.ts';
 import type { Texture } from '../../scene/Texture.ts';
 import { VisibilityPass } from './VisibilityPass.ts';
+import { ShadowPass } from './ShadowPass.ts';
+import { RasterLighting } from './RasterLighting.ts';
 import { ProbeVolume, probeBounds } from '../ProbeVolume.ts';
 import { TRIANGLE_FLOATS } from '../../scene/Scene.ts';
 import { blueNoiseTexels, BLUE_NOISE_SIZE, BLUE_NOISE_CHANNELS } from '../blueNoise.ts';
@@ -48,6 +50,10 @@ export class PathTracePass {
   private probeIrradiancePipeline: GPUComputePipeline | null = null;
   private probeDistancePipeline: GPUComputePipeline | null = null;
   private readonly probes: ProbeVolume;
+  private readonly shadows: ShadowPass;
+  private readonly rasterLighting: RasterLighting;
+  /** Whole scene box (BVH root): everything that can cast a shadow. */
+  private fullBounds: Float32Array | null = null;
   private volumeEntries: GPUBindGroupEntry[] = [];
   /** Scene bounds (min xyz, max xyz) from the BVH root, for fitting the probe grid. */
   private sceneBounds: Float32Array | null = null;
@@ -110,6 +116,8 @@ export class PathTracePass {
     this.blueNoiseView = this.blueNoise.createView();
     this.visibility = new VisibilityPass(device);
     this.probes = new ProbeVolume(device);
+    this.shadows = new ShadowPass(device);
+    this.rasterLighting = new RasterLighting(device);
   }
 
   async init(): Promise<void> {
@@ -121,6 +129,8 @@ export class PathTracePass {
       createComputePipeline(this.device, 'probe-distance', pathtraceWGSL, 'probeDistanceUpdate'),
       this.textureBuilder.init(),
       this.visibility.init(),
+      this.shadows.init(),
+      this.rasterLighting.init(),
     ]);
   }
 
@@ -185,6 +195,8 @@ export class PathTracePass {
     this.casterBuffer = b.casters;
     this.casterData = scene.casters;
     this.sceneBounds = scene.triangleCount > 0 ? probeBounds(scene.triangles, scene.triangleCount, TRIANGLE_FLOATS) : null;
+    const n = scene.bvhNodes;
+    this.fullBounds = scene.triangleCount > 0 ? new Float32Array([n[0], n[1], n[2], n[4], n[5], n[6]]) : null;
     this.lightPower = scene.lightPower;
     this.uploadMaterials(scene.materials);
     this.triangleCount = scene.triangleCount;
@@ -207,8 +219,23 @@ export class PathTracePass {
     const raster = f.settings.primaryVisibility === 'raster';
     this.jitter = antialiasingPoint(f.frameIndex, Math.max(0, f.settings.antialiasing));
     // Primary visibility by rasterisation (both views drawn even when unused, so the bindings stay valid).
-    this.visibility.encode(encoder, this.triangleBuffer, raster ? this.triangleCount : 0, f.camera, fb.width, fb.height, this.jitter);
+    const rasterLit = f.settings.shading === 'raster';
+    this.visibility.encode(encoder, this.triangleBuffer, this.materialBuffer!, raster || rasterLit ? this.triangleCount : 0, f.camera, fb.width, fb.height, this.jitter, rasterLit);
     const photons = this.writeUniforms(f, fb.width, fb.height);
+    if (rasterLit && this.fullBounds && this.sceneBounds) {
+      const env = f.environment;
+      const sunOn = env.sunRadiance[0] + env.sunRadiance[1] + env.sunRadiance[2] > 0;
+      // Shadows reach the far corner of the detailed part of the scene (at most 400 m).
+      const b = this.sceneBounds, p = f.camera.position;
+      let far = 1;
+      for (let k = 0; k < 8; k++) {
+        far = Math.max(far, Math.hypot((k & 1 ? b[3] : b[0]) - p[0], (k & 2 ? b[4] : b[1]) - p[1], (k & 4 ? b[5] : b[2]) - p[2]));
+      }
+      this.shadows.encode(
+        encoder, sunOn, this.triangleBuffer, this.materialBuffer!, this.triangleCount, f.camera, fb.width / fb.height,
+        env.sunDirection, this.fullBounds, Math.min(far, 400), Math.max(256, f.settings.shadowMapSize | 0),
+      );
+    }
     const shared = [
       { binding: 0, resource: { buffer: this.uniformBuffer } },
       { binding: 1, resource: { buffer: this.triangleBuffer } },
@@ -280,6 +307,26 @@ export class PathTracePass {
       });
       this.bindGroups.set(key, bg);
     }
+    if (rasterLit && this.rasterLighting.ready) {
+      const entries: GPUBindGroupEntry[] = [
+        ...shared,
+        { binding: 5, resource: { buffer: fb.current } },
+        { binding: 6, resource: { buffer: fb.gbufferCurrent } },
+        { binding: 8, resource: { buffer: fb.caustic } },
+        { binding: 9, resource: { buffer: f.skyView } },
+        ...volumeEntries,
+        { binding: 16, resource: this.visibility.centre!.view },
+        { binding: 17, resource: this.visibility.jittered!.view },
+        ...this.probeEntries(pr.parity),
+        { binding: 25, resource: this.directView! },
+        { binding: 26, resource: this.shadows.view! },
+        { binding: 27, resource: this.shadows.sampler },
+        { binding: 28, resource: { buffer: this.shadows.uniforms } },
+        { binding: 29, resource: this.visibility.glass!.view },
+      ];
+      this.rasterLighting.encode(encoder, fb.width, fb.height, entries, `${key}|${this.shadows.generation}|${bufferKey(f.volumes.uniforms)}|${this.textureKey}`);
+      return;
+    }
     const pass = encoder.beginComputePass({ label: 'pathtrace' });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bg);
@@ -301,7 +348,9 @@ export class PathTracePass {
   private encodeProbes(encoder: GPUCommandEncoder, f: PathTraceFrame, shared: GPUBindGroupEntry[]): void {
     const pr = this.probes;
     const s = f.settings;
-    pr.configure(this.sceneBounds, Math.max(0, s.giProbes | 0), s.probeRays);
+    // Raster lighting takes all its bounce light from the probes: always on there.
+    const budget = s.shading === 'raster' ? Math.max(1024, s.giProbes | 0) : Math.max(0, s.giProbes | 0);
+    pr.configure(this.sceneBounds, budget, s.probeRays);
     pr.beginFrame();
     if (!pr.enabled) return;
     const cur = pr.parity, prev = cur ^ 1;
@@ -426,6 +475,8 @@ export class PathTracePass {
     this.visibility.destroy();
     this.probes.destroy();
     this.direct?.destroy();
+    this.shadows.destroy();
+    this.rasterLighting.destroy();
   }
 }
 

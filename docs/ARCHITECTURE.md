@@ -189,6 +189,30 @@ traced. Presets: Low 1 bounce + 2048 probes × 64 rays, Medium 2 bounces + 4096
 Sponza this matches the previous presets' error against a converged
 reference at the same or lower cost (Low −27% trace time).
 
+**Raster lighting** (`shading: 'raster'`, used by Low) is the bottom tier.
+The visibility pass draws the opaque scene and, separately, the nearest glass
+in front of it. Then, in one compute pass (`raster-lighting`):
+
+1. `rasterPrepass`: world position and view depth of the opaque surface per pixel.
+2. `rasterAO`: screen-space ambient occlusion (4 directions × 4 steps within a
+   radius of 0.35 probe spacings), for creases the probes are too coarse for.
+3. `rasterMain`: sun from cascaded shadow maps (`ShadowPass`: 3 cascades fitted
+   to the view, texel-snapped, 8-tap rotated PCF), lamps from one traced shadow
+   ray, bounce light from the probes × AO, the sky and clouds, single-scatter
+   fog. Smooth mirrors trace their reflection (up to 3).
+4. A mip chain of the opaque image, then `rasterGlass`: the refracted ray is
+   traced to the glass's back face, bent again (so spheres invert like
+   lenses) and traced on to the surface it reaches. That surface's light is
+   read from the opaque image where it appears on screen, from a blurrier mip
+   the rougher the glass, or lit directly when it is hidden or off screen.
+   Plus the reflection (traced on smooth glass, probes on rough) and the sun's
+   highlight, by Fresnel.
+
+Glass casts a full shadow in the shadow map, and the caustic photons add back
+the light it focuses. In Sponza at the same resolution, raster-lit Low is
+within noise of path-traced Low (error 0.236 vs 0.221 against the reference)
+at 24% less GPU time, most of it now the probes.
+
 Next: probes that follow the camera in large worlds (scrolling or cascaded
 volumes), probe relocation out of walls, screen-space AO and reflections for
 Low, and updating only part of the probes per frame on slow GPUs.
