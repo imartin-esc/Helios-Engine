@@ -240,6 +240,23 @@ How to use this file:
     each path. No measurable frame-time cost.
   - The texture is made at start-up by void-and-cluster (about 90 ms) and
     never changes. Examples: a *Blue noise* checkbox, to compare.
+- **Raster primary visibility** (`RenderSettings.primaryVisibility`,
+  `'raster'` by default, or `'traced'`): the first step towards the hybrid
+  renderer. A raster pass draws the scene into a visibility buffer (the
+  triangle each pixel sees), pulling vertices straight from the path
+  tracer's triangle buffer, and the G-buffer and each pixel's first sample
+  start from those hits instead of traversing the BVH. The image is the same
+  (difference from traced primary rays below the noise between two traced
+  runs). Saves about 1.4 ms per frame in Sponza on High (13% of the path
+  tracer's time at 1 sample per pixel, minus 0.5–1 ms for the raster pass).
+  - Anti-aliasing of the first sample now uses one sub-pixel point per frame
+    for the whole image (a tent-shaped Halton sequence, as in TAA) rather than
+    one per pixel, so the raster view can be drawn through it. It converges to
+    the same image. Depth of field still traces its lens samples.
+  - Examples: a *Raster primary* checkbox.
+- **GPU timings per pass**: `RenderStats.gpuPassMs` (milliseconds per pass
+  label, from timestamp queries) and `gpuFrameMs`, when the device supports
+  `timestamp-query`. The examples show the GPU time and the costliest passes.
 
 ### Changed
 

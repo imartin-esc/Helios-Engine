@@ -34,8 +34,11 @@ Scene ──compile()──► world-space triangles + BVH + materials + light C
 AtmospherePass (compute) ── cloud noise (once), transmittance + multi-scatter LUTs (on atmosphere change),
         │                   sky-view LUT (whenever the sun moves), cloud panorama + sky irradiance
         │                   (whenever the sky or clouds change), Volumes uniforms (clouds, fog)
-PathTracePass  lightTrace (compute) ── photons from sun/emitters through glass, splat glass→diffuse hits
-               main (compute)       ── camera paths + G-buffer (pixel-centre primary hit) + splats
+PathTracePass  visibility (raster)  ── triangle id per pixel, drawn from the triangle buffer by vertex
+                                       pulling: at pixel centres (G-buffer) and at this frame's AA point
+               lightTrace (compute) ── photons from sun/emitters through glass, splat glass→diffuse hits
+               main (compute)       ── camera paths + G-buffer (pixel-centre primary hit) + splats;
+                                       the G-buffer and first sample start at the raster hits
         │
 TemporalPass (compute)  ── reproject history into the current view (G-buffer consistency tests),
         │                  accumulate, estimate variance from luminance moments
@@ -147,6 +150,29 @@ Design rules that keep that path open:
    so a future adaptive-quality controller can change them each frame.
 4. **No global state.** Several `Renderer`s can share one `GPUContext`.
 
+## Towards the hybrid pipeline
+
+Primary visibility is rasterised already (`primaryVisibility: 'raster'`, the
+default): a visibility buffer stores the triangle each pixel sees, and the
+compute passes intersect the camera ray with that one triangle instead of
+traversing the BVH. The image is the same as with traced primary rays (tested
+against them). Depth of field keeps tracing its lens samples.
+
+The plan is for the quality presets to trade ray tracing for raster-style
+approximations as they go down, all built on that visibility buffer:
+
+| Preset | Direct light | Indirect light | Reflections |
+| ------ | ------------ | -------------- | ----------- |
+| Ultra  | path traced  | path traced, many bounces | path traced |
+| High   | path traced  | path traced; long paths end in the probe cache | path traced |
+| Medium | ray-traced shadows (sun + sampled lights) | 1 traced bounce at half resolution, then probes | traced on smooth surfaces, probes on rough |
+| Low    | ray-traced shadows at reduced rate, or shadow maps | irradiance probes (DDGI-style, ray-traced a few rays per probe per frame) + screen-space AO | sky/probes + screen-space reflections |
+
+The shared new piece is a probe volume (irradiance and visibility per probe,
+updated by ray tracing over time), which lights Low and Medium on its own and
+lets High end paths early with little bias. `RenderStats.gpuPassMs` (GPU
+timestamps per pass) measures each step.
+
 ## Scalability levers (fast to slow GPUs)
 
 | Lever                    | Where                                | Effect                               |
@@ -156,7 +182,8 @@ Design rules that keep that path open:
 | `maxBounces` / RR depth  | RenderSettings                       | Path length                          |
 | `maxSamples`             | RenderSettings                       | Stops work once converged            |
 | `maxPixelRatio`          | RenderSettings                       | Caps the HiDPI backing store         |
-| *(planned)* hybrid mode  | raster primary + 1-bounce RT         | Far cheaper than full path tracing   |
+| `primaryVisibility`      | RenderSettings                       | Raster first hit: saves 2 rays/pixel |
+| *(planned)* hybrid tiers | probes + traced shadows/bounce       | Far cheaper than full path tracing   |
 | `denoiseIterations`      | RenderSettings                       | Clean image from few samples         |
 | `temporalMaxHistory`     | RenderSettings                       | Smoothness vs lag while moving       |
 | *(planned)* dynamic res  | controller targets a frame time      | Holds the frame rate on weak GPUs    |

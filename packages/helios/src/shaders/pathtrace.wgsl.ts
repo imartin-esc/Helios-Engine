@@ -65,6 +65,10 @@ ${commonWGSL}
 @group(0) @binding(14) var materialSampler: sampler;
 // Tileable blue noise, four independent masks (render/blueNoise.ts).
 @group(0) @binding(15) var blueNoise: texture_2d<f32>;
+// Raster visibility (render/passes/VisibilityPass.ts): triangle index + 1 per
+// pixel, at pixel centres and at this frame's anti-aliasing offset.
+@group(0) @binding(16) var visibilityCentre: texture_2d<u32>;
+@group(0) @binding(17) var visibilityJittered: texture_2d<u32>;
 
 // ------------------------------------------------------------- random numbers
 // The first frame.blueNoiseDims random numbers of each camera sample come from
@@ -140,6 +144,44 @@ fn hilbertCell(d: u32) -> vec2u {
 const CAUSTIC_SCALE: f32 = ${CAUSTIC_SCALE}.0;
 
 ${bvhWGSL}
+
+/** No raster hit given: trace the ray. */
+const TRACE_PRIMARY: u32 = 0xffffffffu;
+
+/**
+ * Camera-ray hit from the raster visibility buffer (vis = triangle index + 1,
+ * 0 = sky): the ray is intersected with that one triangle instead of the
+ * whole BVH. Its barycentrics are clamped to the triangle, since rasterisation
+ * and ray tests can disagree by rounding at edges. Falls back to tracing if
+ * the ray is (numerically) parallel to the triangle or hits behind the camera.
+ */
+fn primaryHit(vis: u32, ro: vec3f, rd: vec3f) -> Hit {
+  if (vis == TRACE_PRIMARY) { return traceClosest(ro, rd, FAR); }
+  var hit: Hit;
+  hit.t = FAR;
+  hit.tri = NO_HIT;
+  if (vis == 0u) { return hit; }
+  let tri = triangles[vis - 1u];
+  let e1 = tri.v1.xyz - tri.v0.xyz;
+  let e2 = tri.v2.xyz - tri.v0.xyz;
+  let p = cross(rd, e2);
+  let det = dot(e1, p);
+  if (abs(det) < 1e-20) { return traceClosest(ro, rd, FAR); }
+  let invDet = 1.0 / det;
+  let s = ro - tri.v0.xyz;
+  let q = cross(s, e1);
+  let t = dot(e2, q) * invDet;
+  if (!(t > 0.0)) { return traceClosest(ro, rd, FAR); }
+  var u = max(dot(s, p) * invDet, 0.0);
+  var v = max(dot(rd, q) * invDet, 0.0);
+  let uv = u + v;
+  if (uv > 1.0) { u /= uv; v /= uv; }
+  hit.t = t;
+  hit.u = u;
+  hit.v = v;
+  hit.tri = vis - 1u;
+  return hit;
+}
 ${bsdfWGSL}
 ${spectralWGSL}
 ${skyLookupWGSL}
@@ -491,7 +533,8 @@ fn clampIndirect(c: vec3f, indirect: bool) -> vec3f {
   return select(c, c * (frame.fireflyClamp / m), m > frame.fireflyClamp);
 }
 
-fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
+/** firstVis: raster visibility of the camera ray (see primaryHit), or TRACE_PRIMARY. */
+fn tracePath(roIn: vec3f, rdIn: vec3f, firstVis: u32) -> vec3f {
   var ro = roIn;
   var rd = rdIn;
   var radiance = vec3f(0.0);
@@ -514,7 +557,8 @@ fn tracePath(roIn: vec3f, rdIn: vec3f) -> vec3f {
   var coneSpread = pixelSpread();
 
   for (var bounce = 0u; bounce < frame.maxBounces; bounce++) {
-    let hit = traceClosest(ro, rd, FAR);
+    var hit: Hit;
+    if (bounce == 0u) { hit = primaryHit(firstVis, ro, rd); } else { hit = traceClosest(ro, rd, FAR); }
 
     if (volumes.fogOn != 0u) {
       let tSurface = select(hit.t, FAR, hit.tri == NO_HIT);
@@ -724,7 +768,7 @@ fn fixTerminator(dir: vec3f, ng: vec3f, transmit: bool) -> vec3f {
   return normalize(dir - (gd - side * 1e-3) * ng - gd * ng);
 }
 
-fn writeGBuffer(pixel: u32, rd0: vec3f) {
+fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
   let o = pixel * 3u;
   var ro = frame.camPos;
   var rd = rd0;
@@ -746,7 +790,8 @@ fn writeGBuffer(pixel: u32, rd0: vec3f) {
   var glassMat = 0.0;
 
   for (var depth = 0u; depth <= PSR_MAX_DEPTH; depth++) {
-    let hit = traceClosest(ro, rd, FAR);
+    var hit: Hit;
+    if (depth == 0u) { hit = primaryHit(firstVis, ro, rd); } else { hit = traceClosest(ro, rd, FAR); }
     if (hit.tri == NO_HIT) {
       if (firstMat < 0.0) {
         gbuffer[o] = vec4f(frame.camPos + rd0 * 1e4, -1.0);
@@ -883,7 +928,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   writeGBuffer(pixel, normalize(
     frame.camForward
     + frame.camRight * (centre.x * frame.tanHalfFov * aspect)
-    - frame.camUp * (centre.y * frame.tanHalfFov)));
+    - frame.camUp * (centre.y * frame.tanHalfFov)),
+    select(TRACE_PRIMARY, textureLoad(visibilityCentre, gid.xy, 0).x, frame.rasterPrimary != 0u));
 
   var sum = vec3f(0.0);
   let wavelengthSeed = pcgHash(pixel * 0x2c9277b5u + 17u);
@@ -895,7 +941,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // filter centred on the pixel. Accumulation over frames then averages the
     // edges; radius 0 traces through the pixel centre (aliased).
     let aa = rand2();
-    let jitter = 0.5 + vec2f(tentSample(aa.x), tentSample(aa.y)) * frame.filterRadius;
+    var jitter = 0.5 + vec2f(tentSample(aa.x), tentSample(aa.y)) * frame.filterRadius;
+    // The first sample can start at the raster view, which was drawn through
+    // this frame's sub-pixel point (the same for every pixel, a tent-filtered
+    // Halton sequence over frames, as in TAA). Not with depth of field: the
+    // lens moves the ray origin, which a raster view cannot follow.
+    var firstVis = TRACE_PRIMARY;
+    if (sIdx == 0u && frame.rasterPrimary != 0u && frame.aperture <= 0.0) {
+      jitter = frame.jitter;
+      firstVis = textureLoad(visibilityJittered, gid.xy, 0).x;
+    }
     let ndc = (vec2f(gid.xy) + jitter) / vec2f(res) * 2.0 - 1.0;
     var rd = normalize(
       frame.camForward
@@ -908,7 +963,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       ro = ro + frame.camRight * lens.x + frame.camUp * lens.y;
       rd = normalize(focusPoint - ro);
     }
-    var c = tracePath(ro, rd);
+    var c = tracePath(ro, rd, firstVis);
     // Guard against NaN/Inf from degenerate geometry.
     if (!(c.x == c.x && c.y == c.y && c.z == c.z) || maxComponent(c) > 1e20) { c = vec3f(0.0); }
     sum += c;

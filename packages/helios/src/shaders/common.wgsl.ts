@@ -29,7 +29,9 @@ struct FrameUniforms {
   fireflyClamp: f32,   rrDepth: u32, photonCount: u32, numCasters: u32,
   sunPhotonProb: f32,  lightPower: f32, pixelArea: f32, filterRadius: f32,
   nightSky: vec3f,     skyModel: u32,   // skyModel: 0 = gradient, 1 = atmosphere LUT
-  blueNoiseDims: u32,  pad0: u32, pad1: u32, pad2: u32, // leading dimensions of each camera sample drawn from blue noise
+  blueNoiseDims: u32,  // leading dimensions of each camera sample drawn from blue noise
+  rasterPrimary: u32,  // 1 = camera rays start at the raster visibility buffer's hits
+  jitter: vec2f,       // anti-aliasing sample position of the raster view, in pixels (0.5 = centre)
 }
 
 // v0.w = material index, n0.w = light selection pdf / area (0 if not emissive)

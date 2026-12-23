@@ -127,6 +127,8 @@ const INFO = {
     'Loads a preset for all renderer settings below. Low suits integrated GPUs and laptops, High an RTX 4070-class GPU, Ultra is for reference-quality stills. You can still adjust any setting afterwards.',
   blueNoise:
     'Spread the random numbers of neighbouring pixels evenly (blue noise) instead of independently (white noise). Each frame has the same amount of noise, but finer grained, so it looks smoother and the denoiser cleans it up better, especially while moving. Turn it off to compare.',
+  rasterPrimary:
+    'Find the surface each pixel sees first with the GPU rasteriser instead of a traced ray, then trace the light from there (the first step towards the hybrid renderer). Same image, slightly faster; the GPU line below shows the time per pass. Turn it off to compare.',
   reproject:
     'When the camera moves, reuse the image accumulated so far by reprojecting it into the new view instead of starting from black. Only newly revealed areas start from scratch. Turn it off to compare.',
   resolutionScale:
@@ -249,7 +251,17 @@ function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement
   blue.checked = engine.settings.blueNoise;
   blue.addEventListener('change', () => (engine.settings.blueNoise = blue.checked));
   refreshers.push(() => (blue.checked = engine.settings.blueNoise));
-  top.append(controlRow('Quality', INFO.quality, quality), controlRow('Temporal reprojection', INFO.reproject, reproject), controlRow('Blue noise', INFO.blueNoise, blue));
+  const raster = document.createElement('input');
+  raster.type = 'checkbox';
+  raster.checked = engine.settings.primaryVisibility === 'raster';
+  raster.addEventListener('change', () => (engine.settings.primaryVisibility = raster.checked ? 'raster' : 'traced'));
+  refreshers.push(() => (raster.checked = engine.settings.primaryVisibility === 'raster'));
+  top.append(
+    controlRow('Quality', INFO.quality, quality),
+    controlRow('Temporal reprojection', INFO.reproject, reproject),
+    controlRow('Blue noise', INFO.blueNoise, blue),
+    controlRow('Raster primary', INFO.rasterPrimary, raster),
+  );
   if (opts.dayCycle) {
     const auto = document.createElement('input');
     auto.type = 'checkbox';
@@ -311,10 +323,23 @@ function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement
       `<b>${engine.fps.toFixed(0)}</b> fps  ${engine.frameTime.toFixed(1)} ms\n` +
       `samples <b>${s.samples}</b>${s.converged ? ' (converged)' : ''}\n` +
       `render ${s.renderWidth}×${s.renderHeight}${engine.camera.autoExposure ? ` · auto EV ${s.autoExposureEV >= 0 ? '+' : ''}${s.autoExposureEV.toFixed(1)}` : ''}\n` +
+      (s.gpuFrameMs > 0 ? `GPU ${s.gpuFrameMs.toFixed(1)} ms · ${gpuBreakdown(s.gpuPassMs)}\n` : '') +
       `tris ${s.triangles.toLocaleString()} · lights ${s.emissiveTriangles}\n` +
       `bvh ${s.bvhNodes.toLocaleString()} nodes, depth ${s.bvhDepth} (${s.lastBuildMs.toFixed(1)} ms)\n` +
       `${escapeHtml(gpuName)}`;
   });
+}
+
+/** The costliest GPU passes, e.g. "trace 11.2 · denoise 2.1 · temporal 1.4". Passes sharing a stem (atrous-0..4) are summed. */
+function gpuBreakdown(ms: Record<string, number>): string {
+  const names: Record<string, string> = { pathtrace: 'trace', atrous: 'denoise', lighttrace: 'caustics', visibility: 'raster' };
+  const sums = new Map<string, number>();
+  for (const [label, t] of Object.entries(ms)) {
+    const stem = label.replace(/-\d+$/, '');
+    const name = names[stem] ?? stem;
+    sums.set(name, (sums.get(name) ?? 0) + t);
+  }
+  return [...sums].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, t]) => `${n} ${t.toFixed(1)}`).join(' · ');
 }
 
 function escapeHtml(s: string): string {

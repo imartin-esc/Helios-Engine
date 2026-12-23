@@ -9,7 +9,7 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - Specular-aware reprojection for reflections, and separate diffuse/specular denoising
 - ~~Caustics via light tracing; spectral dispersion~~ (done). Next: caustics seen in mirrors/through glass (currently camera paths only), and photon guiding for area lights
 - ~~Blue-noise sampling for the first dimensions of each path~~ (done). Next: spatiotemporal blue noise (also well spread over frames) or a scrambled Sobol sampler for the deeper bounces
-- GPU timestamp queries, plus a dynamic-resolution controller that targets a frame time
+- ~~GPU timestamp queries~~ (done: `RenderStats.gpuPassMs`). Next: a dynamic-resolution controller that targets a frame time
 
 ## 0.3: Content pipeline
 - ~~glTF 2.0 loader (meshes, PBR materials, transmission/IOR/emissive strength, cameras)~~ (done). Next: punctual lights (with analytic lights), alpha mask/blend, animation
@@ -17,10 +17,11 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - HDR environment maps with importance sampling
 - Two-level BVH (TLAS/BLAS) so moving objects only rebuild the top level; build in a Web Worker
 
-## 0.4: Hybrid renderer
-- Raster G-buffer pass for primary visibility
-- Ray-traced shadows, reflections and 1–2 bounce GI from the G-buffer
-- A "Hybrid" quality mode alongside the "Path traced" reference mode
+## 0.4: Hybrid renderer (tier plan in ARCHITECTURE.md)
+- ~~Raster visibility buffer for primary visibility~~ (done: G-buffer and first sample start at raster hits)
+- Irradiance probe volume (DDGI-style: ray-traced irradiance + visibility, updated over frames)
+- Low / Medium presets on the hybrid path: ray-traced shadows, one traced bounce, probes for the rest, screen-space AO and reflections
+- High: path traced, with the probe cache ending long paths
 - TAA / temporal upscaling
 
 ## 0.5: Ray-marched volumes

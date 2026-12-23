@@ -7,6 +7,7 @@ import type { FrameBuffers } from '../FrameBuffers.ts';
 import { createComputePipeline, bufferKey } from '../gpuUtil.ts';
 import { TextureArrayBuilder, type TextureArray } from '../TextureArray.ts';
 import type { Texture } from '../../scene/Texture.ts';
+import { VisibilityPass } from './VisibilityPass.ts';
 import { blueNoiseTexels, BLUE_NOISE_SIZE, BLUE_NOISE_CHANNELS } from '../blueNoise.ts';
 
 const UNIFORM_SIZE = 224;
@@ -62,6 +63,9 @@ export class PathTracePass {
   private readonly textureSampler: GPUSampler;
   private readonly blueNoise: GPUTexture;
   private readonly blueNoiseView: GPUTextureView;
+  private readonly visibility: VisibilityPass;
+  /** This frame's anti-aliasing point for the raster view (pixels, 0.5 = centre). */
+  private jitter: [number, number] = [0.5, 0.5];
 
   triangleCount = 0;
   lightCount = 0;
@@ -89,6 +93,7 @@ export class PathTracePass {
       { bytesPerRow: BLUE_NOISE_SIZE * BLUE_NOISE_CHANNELS * 4 }, [BLUE_NOISE_SIZE, BLUE_NOISE_SIZE],
     );
     this.blueNoiseView = this.blueNoise.createView();
+    this.visibility = new VisibilityPass(device);
   }
 
   async init(): Promise<void> {
@@ -96,6 +101,7 @@ export class PathTracePass {
       createComputePipeline(this.device, 'pathtrace', pathtraceWGSL, 'main'),
       createComputePipeline(this.device, 'lighttrace', pathtraceWGSL, 'lightTrace'),
       this.textureBuilder.init(),
+      this.visibility.init(),
     ]);
   }
 
@@ -178,6 +184,10 @@ export class PathTracePass {
 
   encode(encoder: GPUCommandEncoder, fb: FrameBuffers, f: PathTraceFrame): void {
     if (!this.pipeline || !this.lightPipeline || !this.triangleBuffer) return;
+    const raster = f.settings.primaryVisibility === 'raster';
+    this.jitter = antialiasingPoint(f.frameIndex, Math.max(0, f.settings.antialiasing));
+    // Primary visibility by rasterisation (both views drawn even when unused, so the bindings stay valid).
+    this.visibility.encode(encoder, this.triangleBuffer, raster ? this.triangleCount : 0, f.camera, fb.width, fb.height, this.jitter);
     const photons = this.writeUniforms(f, fb.width, fb.height);
     const shared = [
       { binding: 0, resource: { buffer: this.uniformBuffer } },
@@ -217,7 +227,7 @@ export class PathTracePass {
     }
 
     // 2. Camera paths (+ G-buffer); adds the caustic splats into 'current'.
-    const key = 'camera|' + bufferKey(fb.current, fb.gbufferCurrent, fb.caustic, f.skyView);
+    const key = 'camera|' + bufferKey(fb.current, fb.gbufferCurrent, fb.caustic, f.skyView) + '|' + this.visibility.generation;
     let bg = this.bindGroups.get(key);
     if (!bg) {
       bg = this.device.createBindGroup({
@@ -230,6 +240,8 @@ export class PathTracePass {
           { binding: 8, resource: { buffer: fb.caustic } },
           { binding: 9, resource: { buffer: f.skyView } },
           ...volumeEntries,
+          { binding: 16, resource: this.visibility.centre!.view },
+          { binding: 17, resource: this.visibility.jittered!.view },
         ],
       });
       this.bindGroups.set(key, bg);
@@ -298,6 +310,8 @@ export class PathTracePass {
     F[47] = Math.max(0, settings.antialiasing);
     F.set(env.atmosphere ? env.nightSky : [0, 0, 0], 48); U[51] = env.atmosphere ? 1 : 0;
     U[52] = settings.blueNoise ? BLUE_NOISE_DIMS : 0;
+    U[53] = settings.primaryVisibility === 'raster' ? 1 : 0;
+    F[54] = this.jitter[0]; F[55] = this.jitter[1];
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
     return photons;
   }
@@ -319,7 +333,34 @@ export class PathTracePass {
     }
     this.textures.texture.destroy();
     this.blueNoise.destroy();
+    this.visibility.destroy();
   }
+}
+
+/** Halton(2, 3) point i (i ≥ 1), in [0, 1)². */
+function halton(i: number): [number, number] {
+  const radical = (n: number, b: number) => {
+    let f = 1, r = 0;
+    for (; n > 0; n = Math.floor(n / b)) { f /= b; r += f * (n % b); }
+    return r;
+  };
+  return [radical(i, 2), radical(i, 3)];
+}
+
+/** Sample of the tent filter on [-1, 1] (as tentSample in the shader). */
+function tentSample(u: number): number {
+  const t = 2 * u;
+  return t < 1 ? Math.sqrt(t) - 1 : 1 - Math.sqrt(Math.max(0, 2 - t));
+}
+
+/**
+ * Anti-aliasing point of frame i for the raster view, in pixels from the
+ * pixel's corner: a Halton sequence over frames, shaped by the same tent
+ * filter as the traced samples so the converged image is the same.
+ */
+export function antialiasingPoint(frame: number, radius: number): [number, number] {
+  const [a, b] = halton((frame % 1024) + 1);
+  return [0.5 + tentSample(a) * radius, 0.5 + tentSample(b) * radius];
 }
 
 const textureIds = new WeakMap<Texture, number>();

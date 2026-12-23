@@ -1,4 +1,5 @@
 export type Tonemap = 'none' | 'aces' | 'reinhard';
+export type PrimaryVisibility = 'raster' | 'traced';
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
 export interface RenderSettings {
@@ -63,6 +64,14 @@ export interface RenderSettings {
    * pixels, so it looks finer and the denoiser removes it much better.
    */
   blueNoise: boolean;
+  /**
+   * How camera rays find the surface they see first. 'raster' draws the
+   * scene with the GPU's rasteriser (a visibility buffer) and starts paths
+   * there, saving a BVH traversal per pixel for the G-buffer and one for the
+   * first sample. 'traced' traces those rays too (the reference). Both give
+   * the same image; depth of field always traces its lens samples.
+   */
+  primaryVisibility: PrimaryVisibility;
   /** Cap on device pixel ratio when sizing the canvas backing store. */
   maxPixelRatio: number;
 }
@@ -85,6 +94,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     cloudSteps: 32,
     maxTextureSize: 512,
     blueNoise: true,
+    primaryVisibility: 'raster',
     maxPixelRatio: 1,
   },
   medium: {
@@ -104,6 +114,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     cloudSteps: 48,
     maxTextureSize: 1024,
     blueNoise: true,
+    primaryVisibility: 'raster',
     maxPixelRatio: 1,
   },
   high: {
@@ -123,6 +134,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     cloudSteps: 64,
     maxTextureSize: 1024,
     blueNoise: true,
+    primaryVisibility: 'raster',
     maxPixelRatio: 1.5,
   },
   ultra: {
@@ -144,6 +156,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, RenderSettings> = {
     cloudSteps: 96,
     maxTextureSize: 2048,
     blueNoise: true,
+    primaryVisibility: 'raster',
     maxPixelRatio: 2,
   },
 };

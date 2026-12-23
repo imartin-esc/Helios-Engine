@@ -147,3 +147,19 @@ test('blue noise: void-and-cluster ranks every level once and spreads them evenl
   assert.ok(blockStd(mask) < 0.045, `block std ${blockStd(mask)}`);
   assert.equal(blueNoiseTexels().length, BLUE_NOISE_SIZE * BLUE_NOISE_SIZE * BLUE_NOISE_CHANNELS);
 });
+
+test('raster primary: the anti-aliasing points follow the tent filter', async () => {
+  const { antialiasingPoint } = await import('../packages/helios/src/render/passes/PathTracePass.ts');
+  assert.deepEqual(antialiasingPoint(5, 0), [0.5, 0.5], 'radius 0: pixel centre');
+  // Tent on [-1, 1]: mean 0, variance 1/6, every point within the radius.
+  let m = 0, v = 0;
+  const n = 1024;
+  for (let i = 0; i < n; i++) {
+    const [x, y] = antialiasingPoint(i, 1);
+    assert.ok(Math.abs(x - 0.5) <= 1 && Math.abs(y - 0.5) <= 1);
+    m += x - 0.5 + (y - 0.5);
+    v += (x - 0.5) ** 2 + (y - 0.5) ** 2;
+  }
+  assert.ok(Math.abs(m / (2 * n)) < 0.01, `mean ${m / (2 * n)}`);
+  assert.ok(Math.abs(v / (2 * n) - 1 / 6) < 0.01, `variance ${v / (2 * n)}`);
+});

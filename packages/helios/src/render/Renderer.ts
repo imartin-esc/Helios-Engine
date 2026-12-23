@@ -8,6 +8,7 @@ import { TemporalPass, type ViewState } from './passes/TemporalPass.ts';
 import { DenoisePass } from './passes/DenoisePass.ts';
 import { PresentPass } from './passes/PresentPass.ts';
 import { PostPass } from './passes/PostPass.ts';
+import { GpuTimer } from './GpuTimer.ts';
 import { ExposurePass, meterHistogram } from './passes/ExposurePass.ts';
 import { AtmospherePass } from './passes/AtmospherePass.ts';
 import type { Environment } from '../scene/Environment.ts';
@@ -30,6 +31,14 @@ export interface RenderStats {
   lastBuildMs: number;
   /** Exposure (EV) chosen by auto exposure, before the camera's own exposure is added. */
   autoExposureEV: number;
+  /**
+   * GPU milliseconds per pass label (e.g. 'pathtrace', 'visibility',
+   * 'temporal') from timestamp queries, a frame or two old. Empty when the
+   * device lacks 'timestamp-query'.
+   */
+  gpuPassMs: Record<string, number>;
+  /** Sum of gpuPassMs: GPU time of a frame (0 when not available). */
+  gpuFrameMs: number;
 }
 
 /** Auto exposure never brightens more than this (EV), so night still looks like night. */
@@ -66,6 +75,7 @@ export class Renderer {
   settings: RenderSettings;
 
   private readonly pathTrace: PathTracePass;
+  private readonly timer: GpuTimer;
   private readonly temporal: TemporalPass;
   private readonly denoise: DenoisePass;
   private readonly present: PresentPass;
@@ -105,6 +115,7 @@ export class Renderer {
     this.present = new PresentPass(gpu.device, gpu.format);
     this.post = new PostPass(gpu.device);
     this.exposure = new ExposurePass(gpu.device);
+    this.timer = new GpuTimer(gpu.device);
     this.atmosphere = new AtmospherePass(gpu.device);
   }
 
@@ -145,6 +156,8 @@ export class Renderer {
       emissiveTriangles: c?.lightCount ?? 0,
       lastBuildMs: c?.buildTimeMs ?? 0,
       autoExposureEV: this.autoEV ?? 0,
+      gpuPassMs: { ...this.timer.latest },
+      gpuFrameMs: this.timer.totalMs,
     };
   }
 
@@ -247,6 +260,7 @@ export class Renderer {
     // The sky pass also reports changes the environment object doesn't show
     // (the clouds' sky light, which arrives by GPU readback a frame or two late).
     const encoder = this.gpu.device.createCommandEncoder({ label: 'helios-frame' });
+    this.timer.instrument(encoder);
     const skyChanged = this.atmosphere.encode(encoder, env, s.cloudSteps);
     const envSig = JSON.stringify(env);
     const lightingChanged = envSig !== this.environmentSignature || skyChanged;
@@ -319,9 +333,11 @@ export class Renderer {
       post,
       vignette: camera.vignette,
     });
+    this.timer.finish(encoder);
     this.gpu.device.queue.submit([encoder.finish()]);
     this.atmosphere.afterSubmit();
     this.exposure.afterSubmit();
+    this.timer.afterSubmit();
     return !converged;
   }
 
@@ -407,6 +423,7 @@ export class Renderer {
     this.present.destroy();
     this.post.destroy();
     this.exposure.destroy();
+    this.timer.destroy();
     this.atmosphere.destroy();
     this.buffers?.destroy();
     this.context.unconfigure();
