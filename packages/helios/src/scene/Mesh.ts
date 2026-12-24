@@ -14,6 +14,14 @@ export class Mesh {
   visible = true;
   name: string;
   /**
+   * Moves from frame to frame. Dynamic meshes get their own acceleration
+   * structure (built once per geometry), so moving them costs almost nothing;
+   * static meshes share one that is rebuilt when any of them changes. A
+   * static mesh that moves after the first frame becomes dynamic by itself
+   * (after one rebuild); set this up front to skip that rebuild.
+   */
+  dynamic = false;
+  /**
    * Extra object-to-world matrix applied before position/rotation/scale.
    * Loaders put a node's place in its file's hierarchy here (glTF), so the
    * mesh can still be moved with position/rotation/scale. null = identity.

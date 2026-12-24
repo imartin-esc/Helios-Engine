@@ -15,7 +15,7 @@ changes are recorded in [CHANGELOG.md](../CHANGELOG.md).
 - ~~glTF 2.0 loader (meshes, PBR materials, transmission/IOR/emissive strength, cameras)~~ (done). Next: punctual lights (with analytic lights), alpha mask/blend, animation
 - ~~Textures: base colour, metallic-roughness, normal, occlusion and emissive maps~~ (done: one shared texture array, ray-cone mip selection). Next: alpha-masked foliage (any-hit test in traversal), per-texture sizes (atlas or bindless) so one large texture does not inflate all, transmission maps, a second UV set, vertex tangents from the file
 - HDR environment maps with importance sampling
-- Two-level BVH (TLAS/BLAS) so moving objects only rebuild the top level; build in a Web Worker
+- ~~Moving objects without rebuilds~~ (done: dynamic meshes with their own object-space BVHs, motion vectors). Next: a top-level BVH for many moving objects, skinned/animated meshes with BVH refit, building in a Web Worker
 
 ## 0.4: Hybrid renderer (tier plan in ARCHITECTURE.md)
 - ~~Raster visibility buffer for primary visibility~~ (done: G-buffer and first sample start at raster hits)

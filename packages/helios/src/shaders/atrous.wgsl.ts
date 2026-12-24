@@ -54,9 +54,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= res.x || gid.y >= res.y) { return; }
   let p = vec2i(gid.xy);
   let i = gid.y * res.x + gid.x;
-  let g0 = gbuffer[i * 3u];
-  let g1 = gbuffer[i * 3u + 1u];
-  let g2 = gbuffer[i * 3u + 2u];
+  let g0 = gbuffer[i * GBUFFER_STRIDE];
+  let g1 = gbuffer[i * GBUFFER_STRIDE + 1u];
+  let g2 = gbuffer[i * GBUFFER_STRIDE + 2u];
   let c = src[i];
   var result = c;
   let stride = i32(params.stepSize);
@@ -96,8 +96,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let q = p + vec2i(dx, dy) * stride;
         if (any(q < vec2i(0)) || any(q >= vec2i(res))) { continue; }
         let j = u32(q.y) * res.x + u32(q.x);
-        let q0 = gbuffer[j * 3u];
-        let q1 = gbuffer[j * 3u + 1u];
+        let q0 = gbuffer[j * GBUFFER_STRIDE];
+        let q1 = gbuffer[j * GBUFFER_STRIDE + 1u];
         // Exact material match (also of the surface seen in a mirror), so
         // reflections keep their edges. Views via glass are only approximate
         // and every pixel shows a different, flipped piece of the scene: match

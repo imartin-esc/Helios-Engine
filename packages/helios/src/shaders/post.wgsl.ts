@@ -1,3 +1,4 @@
+import { GBUFFER_VEC4S } from './common.wgsl.ts';
 /**
  * Post effects on the denoised HDR image, in exposed linear colour
  * (render/passes/PostPass.ts):
@@ -125,7 +126,7 @@ fn godRayMask(@builtin(global_invocation_id) id: vec3u) {
   var sum = vec3f(0.0);
   for (var k = 0u; k < 4u; k++) {
     let p = min(id.xy * 2u + vec2u(k & 1u, k >> 1u), params.srcSize - 1u);
-    let o = (p.y * params.srcSize.x + p.x) * 3u;
+    let o = (p.y * params.srcSize.x + p.x) * ${GBUFFER_VEC4S}u;
     let g0 = gbuffer[o];
     if (g0.w >= 0.0) { continue; }                  // geometry blocks the light
     let rd = -gbuffer[o + 1u].xyz;

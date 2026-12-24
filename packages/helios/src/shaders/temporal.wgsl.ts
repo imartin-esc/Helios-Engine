@@ -14,6 +14,10 @@ export const TEMPORAL_WORKGROUP = 8;
  *   capped so lighting stays responsive. Disoccluded pixels start fresh.
  * - Lighting changed (e.g. the sun moving): history is kept but capped the
  *   same way, so animated lighting stays smooth instead of restarting.
+ * - Moving objects: the G-buffer holds where each surface point was last
+ *   frame, so their pixels reproject along their own motion (even with the
+ *   camera still), and the scene counts as changed lighting (their shadows
+ *   and reflections move).
  *
  * It also tracks luminance moments to estimate per-pixel variance, which
  * drives the edge-stopping of the spatial denoiser (SVGF, Schied et al. 2017).
@@ -30,7 +34,7 @@ struct TemporalUniforms {
   prevRight: vec3f,   reset: u32,
   prevUp: vec3f,      maxHistory: f32,
   prevForward: vec3f, prevTanHalf: f32,
-  resolution: vec2u,  lightingChanged: u32, pad1: u32,
+  resolution: vec2u,  lightingChanged: u32, sceneMoved: u32,
   pixelAngle: f32,    prevAspect: f32, pad2: f32, pad3: f32,
 }
 
@@ -82,7 +86,7 @@ fn skyVariance(p: vec2i) -> f32 {
       let q = p + vec2i(dx, dy);
       if (any(q < vec2i(0)) || any(q >= res)) { continue; }
       let j = u32(q.y) * params.resolution.x + u32(q.x);
-      if (gbuffer[j * 3u].w >= 0.0) { continue; }
+      if (gbuffer[j * GBUFFER_STRIDE].w >= 0.0) { continue; }
       let l = luminance(current[j].rgb);
       m1 += l;
       m2 += l * l;
@@ -106,10 +110,10 @@ fn spatialVariance(p: vec2i, pos: vec3f, n: vec3f, mat: f32, depth: f32, refract
       let q = p + vec2i(dx, dy);
       if (any(q < vec2i(0)) || any(q >= res)) { continue; }
       let j = u32(q.y) * params.resolution.x + u32(q.x);
-      let g0 = gbuffer[j * 3u];
-      let g1 = gbuffer[j * 3u + 1u];
+      let g0 = gbuffer[j * GBUFFER_STRIDE];
+      let g1 = gbuffer[j * GBUFFER_STRIDE + 1u];
       if (matGroup(g1.w) != matGroup(mat) || dot(g1.xyz, n) < 0.8 || abs(dot(n, g0.xyz - pos)) > tol) { continue; }
-      let l = luminance(current[j].rgb / gbuffer[j * 3u + 2u].rgb);
+      let l = luminance(current[j].rgb / gbuffer[j * GBUFFER_STRIDE + 2u].rgb);
       m1 += l;
       m2 += l * l;
       w += 1.0;
@@ -128,16 +132,23 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let cur = current[i];
   let spp = cur.a;
-  let g0 = gbuffer[i * 3u];
-  let g1 = gbuffer[i * 3u + 1u];
-  let albedo = gbuffer[i * 3u + 2u].rgb;
+  let g0 = gbuffer[i * GBUFFER_STRIDE];
+  let g1 = gbuffer[i * GBUFFER_STRIDE + 1u];
+  let albedo = gbuffer[i * GBUFFER_STRIDE + 2u].rgb;
   // Seen through refracting glass: reprojection is only approximate there.
-  let refracted = gbuffer[i * 3u + 2u].w < 0.0;
+  let refracted = gbuffer[i * GBUFFER_STRIDE + 2u].w < 0.0;
   let pos = g0.xyz;
   let depth = g0.w;
   let n = g1.xyz;
   let mat = g1.w;
   let sky = depth < 0.0;
+  // Where this surface point was last frame (moving objects); itself if it stayed.
+  let g3 = gbuffer[i * GBUFFER_STRIDE + 3u];
+  // w = 2: a moving mirror or glass. g3 is where its surface point was, while
+  // pos is what it shows (a reflected or refracted point): reproject by the
+  // surface, which carries its outline and, near enough, its reflection.
+  let moving = g3.w > 0.5 && any(g3.xyz != pos);
+  let prevWorld = select(pos, g3.xyz, moving);
 
   var h0 = vec4f(0.0); // radiance, samples
   var h1 = vec4f(0.0); // moments, frames
@@ -158,7 +169,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
     if (ok) {
       let j = u32(q.y) * res.x + u32(q.x);
-      if (gbufferPrev[j * 3u].w < 0.0) {
+      if (gbufferPrev[j * GBUFFER_STRIDE].w < 0.0) {
         h0 = historyPrev[j * 2u];
         h1 = historyPrev[j * 2u + 1u];
         if (params.cameraMoved != 0u || params.lightingChanged != 0u) {
@@ -169,7 +180,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   if (params.reset == 0u && !sky) {
-    if (params.cameraMoved == 0u) {
+    // A still camera reads each pixel's own history, unchecked, unless objects
+    // moved: then a pixel they just left would keep their colour (a trail), so
+    // every pixel goes through the checked reprojection below.
+    if (params.cameraMoved == 0u && params.sceneMoved == 0u && !moving) {
       h0 = historyPrev[i * 2u];
       h1 = historyPrev[i * 2u + 1u];
       if (params.lightingChanged != 0u) {
@@ -177,7 +191,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         h1.z = min(h1.z, max(1.0, params.maxHistory / max(spp, 1.0)));
       }
     } else {
-      let d = pos - params.prevPos;
+      let d = prevWorld - params.prevPos;
       let z = dot(d, params.prevForward);
       if (z > 1e-4) {
         let ndc = vec2f(
@@ -193,11 +207,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           let q = base + off;
           if (any(q < vec2i(0)) || any(q >= vec2i(res))) { continue; }
           let j = u32(q.y) * res.x + u32(q.x);
-          let pg0 = gbufferPrev[j * 3u];
-          let pg1 = gbufferPrev[j * 3u + 1u];
+          let pg0 = gbufferPrev[j * GBUFFER_STRIDE];
+          let pg1 = gbufferPrev[j * GBUFFER_STRIDE + 1u];
           if (pg0.w < 0.0 || matGroup(pg1.w) != matGroup(mat)) { continue; }
           // Through glass/mirrors the seen surface may differ: rely on clipping below.
-          if (mat < 4096.0 && (dot(pg1.xyz, n) < 0.9 || abs(dot(n, pg0.xyz - pos)) > tol)) { continue; }
+          if (mat < 4096.0 && (dot(pg1.xyz, n) < 0.9 || abs(dot(n, pg0.xyz - prevWorld)) > tol)) { continue; }
           let bw = select(1.0 - f.x, f.x, off.x == 1) * select(1.0 - f.y, f.y, off.y == 1);
           h0 += historyPrev[j * 2u] * bw;
           h1 += historyPrev[j * 2u + 1u] * bw;
@@ -220,16 +234,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  // Raster lighting's glass shows a screen-space image of what is behind it
-  // (id remainder 4094, see PSR_SCREEN_GLASS in pathtrace.wgsl.ts). That
-  // image moves with no surface, so long reprojected history is a second,
-  // offset copy of it. While anything moves keep only a few frames (enough
+  // Raster lighting's glass, and glass or mirrors that move, show an image
+  // that moves with no surface (id remainder 4094, see PSR_SCREEN_GLASS in
+  // pathtrace.wgsl.ts), so long reprojected history is a second, offset copy
+  // of it. While anything moves keep only a few frames (enough
   // to calm the noise), clipped tightly below.
   let screenGlass = mat >= 4096.0 && mat - floor(mat / 4096.0) * 4096.0 == 4094.0;
   if (screenGlass && (params.cameraMoved != 0u || params.lightingChanged != 0u)) {
     h0.a = min(h0.a, SCREEN_GLASS_HISTORY);
     h1.z = min(h1.z, SCREEN_GLASS_HISTORY);
   }
+
 
   // While the camera or lighting moves, clip the history's colour to the
   // range of this frame's neighbourhood (variance clipping, as in TAA): mean ±
@@ -257,7 +272,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         for (var dx = -1; dx <= 1; dx++) {
           let q = clamp(vec2i(gid.xy) + vec2i(dx, dy), vec2i(0), vec2i(res) - 1);
           let j = u32(q.y) * res.x + u32(q.x);
-          if (sweep == 0 && matGroup(gbuffer[j * 3u + 1u].w) != matGroup(mat)) { continue; }
+          if (sweep == 0 && matGroup(gbuffer[j * GBUFFER_STRIDE + 1u].w) != matGroup(mat)) { continue; }
           let c = toYCoCg(current[j].rgb);
           m1c += c;
           m2c += c * c;

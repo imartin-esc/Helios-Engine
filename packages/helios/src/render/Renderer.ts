@@ -252,6 +252,14 @@ export class Renderer {
     }
     const fb = this.buffers;
     if (this.syncScene(scene)) reset = true;
+    // Dynamic meshes move without a rebuild; their pixels reproject along their own
+    // motion, and the rest of the image treats it like changing light (shadows move).
+    let sceneMoved = false;
+    if (this.compiled && !this.uploading && this.compiled.instances.length) {
+      const update = scene.update(this.compiled);
+      this.pathTrace.updateDynamic(this.compiled, update.triangleRanges);
+      sceneMoved = update.moved;
+    }
 
     const env = scene.environment;
     const imageSig = settingsSignature(s);
@@ -266,7 +274,7 @@ export class Renderer {
     this.timer.instrument(encoder);
     const skyChanged = this.atmosphere.encode(encoder, env, s.cloudSteps);
     const envSig = JSON.stringify(env);
-    const lightingChanged = envSig !== this.environmentSignature || skyChanged;
+    const lightingChanged = envSig !== this.environmentSignature || skyChanged || sceneMoved;
     this.environmentSignature = envSig;
     if (lightingChanged && !s.temporalReprojection) reset = true;
     const camSig = camera.signature();
@@ -294,6 +302,7 @@ export class Renderer {
         previousView: this.previousView,
         cameraMoved: moved,
         lightingChanged,
+        sceneMoved,
         reset,
         maxHistory: s.temporalMaxHistory,
         pixelAngle,

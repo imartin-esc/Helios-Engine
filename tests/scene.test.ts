@@ -274,3 +274,51 @@ test('post effects: bloom, god rays, lens flare and vignette do not restart accu
   assert.deepEqual(names.slice(7, 12), ['bloomKeep', 'bloomWeight', 'rayWeight', 'flareWeight', 'vignette']);
   assert.equal(names.length, 12, '48-byte uniform buffer');
 });
+
+test('dynamic meshes: own BVH block, instance records, cheap updates with motion', async () => {
+  const { Scene, Mesh, Material, createBox, createSphere } = await import('../packages/helios/src/index.ts');
+  const { TRIANGLE_FLOATS, INSTANCE_NODES } = await import('../packages/helios/src/scene/Scene.ts');
+  const { BVH_NODE_FLOATS } = await import('../packages/helios/src/accel/BVH.ts');
+  const scene = new Scene();
+  const floor = new Mesh(createBox(10, 0.2, 10), new Material(), 'floor');
+  const ball = new Mesh(createSphere(0.5, 12, 8), new Material(), 'ball').setPosition(1, 1, 0);
+  ball.dynamic = true;
+  scene.add(floor, ball);
+  const c = scene.compile();
+  assert.equal(c.staticTriangleCount, floor.geometry.triangleCount);
+  assert.equal(c.instances.length, 1);
+  const inst = c.instances[0];
+  assert.equal(inst.triBase, c.staticTriangleCount);
+  assert.equal(inst.triCount, ball.geometry.triangleCount);
+  // The record, read the way the shader reads it (shaders/bvh.wgsl.ts loadInstance).
+  const u = new Uint32Array(c.bvhNodes.buffer);
+  const o = c.instanceBase * BVH_NODE_FLOATS;
+  assert.equal(u[o + 3], inst.nodeBase, 'node base in slot 0 leftFirst');
+  assert.equal(u[o + 7], inst.triBase, 'triangle base in slot 0 count');
+  assert.equal(u[o + 4 * BVH_NODE_FLOATS + 3], inst.triCount, 'triangle count in slot 4 leftFirst');
+  assert.ok(Math.abs(c.bvhNodes[o] - 0.5) < 1e-5 && Math.abs(c.bvhNodes[o + 4] - 1.5) < 1e-5, 'world box x');
+  const rows = (k: number) => [0, 1, 2].map((r) => Array.from(c.bvhNodes.subarray(o + k + r * 4, o + k + r * 4 + 4)));
+  const apply = (m: number[][], p: number[]) => m.map((r) => r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]);
+  assert.deepEqual(apply(rows(8), [1, 1, 0]).map((x) => +x.toFixed(5)), [0, 0, 0], 'world→object');
+  // Move the ball: triangles follow, no rebuild, and current→previous maps back.
+  const before = c.triangles[inst.triBase * TRIANGLE_FLOATS];
+  const sig = scene.geometrySignature();
+  ball.setPosition(1.25, 1, 0);
+  assert.equal(scene.geometrySignature(), sig, 'moving a dynamic mesh needs no rebuild');
+  const update = scene.update(c);
+  assert.ok(update.moved);
+  assert.deepEqual(update.triangleRanges, [[inst.triBase, inst.triCount]]);
+  assert.ok(Math.abs(c.triangles[inst.triBase * TRIANGLE_FLOATS] - before - 0.25) < 1e-5);
+  const c2p = [0, 1, 2].map((r) => {
+    const k = o + 20 + r * 4; // rows start at slot 2's second half
+    return Array.from(c.bvhNodes.subarray(k, k + 4));
+  });
+  assert.deepEqual(apply(c2p, [1.25, 1, 0]).map((x) => +x.toFixed(5)), [1, 1, 0], 'current→previous');
+  // Standing still again: motion back to identity.
+  scene.update(c);
+  assert.deepEqual(apply([0, 1, 2].map((r) => Array.from(c.bvhNodes.subarray(o + 20 + r * 4, o + 24 + r * 4))), [3, 2, 1]).map((x) => +x.toFixed(5)), [3, 2, 1]);
+  // A static mesh that moves becomes dynamic (one rebuild).
+  floor.setPosition(0, 0.1, 0);
+  assert.notEqual(scene.geometrySignature(), sig);
+  assert.ok(floor.dynamic);
+});

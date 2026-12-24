@@ -11,7 +11,14 @@
  *   - ShadowCascades -> render/passes/ShadowPass.ts (fit; SHADOW_UNIFORM_SIZE bytes)
  *   - VisibilityUniforms -> render/passes/VisibilityPass.ts (encode); defined in shaders/visibility.wgsl.ts
  */
+/**
+ * vec4s per pixel in the G-buffer: (position, view depth), (normal, material
+ * id), (albedo, filter scale), (previous-frame position, 1 if it moved).
+ */
+export const GBUFFER_VEC4S = 4;
+
 export const commonWGSL = /* wgsl */ `
+const GBUFFER_STRIDE: u32 = ${GBUFFER_VEC4S}u;
 const PI: f32 = 3.14159265358979;
 const TWO_PI: f32 = 6.28318530717959;
 const INV_PI: f32 = 0.318309886183791;
@@ -35,6 +42,10 @@ struct FrameUniforms {
   blueNoiseDims: u32,  // leading dimensions of each camera sample drawn from blue noise
   rasterPrimary: u32,  // 1 = camera rays start at the raster visibility buffer's hits
   jitter: vec2f,       // anti-aliasing sample position of the raster view, in pixels (0.5 = centre)
+  numInstances: u32,   // dynamic meshes (records in the BVH buffer from instanceBase)
+  instanceBase: u32,
+  numStaticTris: u32,  // triangles of the static BVH (the first block of the triangle buffer)
+  pad3: u32,
 }
 
 // v0.w = material index, n0.w = light selection pdf / area (0 if not emissive)

@@ -11,10 +11,11 @@ import { VisibilityPass } from './VisibilityPass.ts';
 import { ShadowPass } from './ShadowPass.ts';
 import { RasterLighting } from './RasterLighting.ts';
 import { ProbeVolume, probeBounds } from '../ProbeVolume.ts';
-import { TRIANGLE_FLOATS } from '../../scene/Scene.ts';
+import { TRIANGLE_FLOATS, INSTANCE_NODES } from '../../scene/Scene.ts';
+import { BVH_NODE_FLOATS } from '../../accel/BVH.ts';
 import { blueNoiseTexels, BLUE_NOISE_SIZE, BLUE_NOISE_CHANNELS } from '../blueNoise.ts';
 
-const UNIFORM_SIZE = 224;
+const UNIFORM_SIZE = 240;
 /** Leading random numbers of each camera sample drawn from blue noise (pixel jitter, lens and the first bounces). */
 export const BLUE_NOISE_DIMS = 16;
 const MAX_PHOTONS = 65535 * LIGHTTRACE_WORKGROUP;
@@ -90,6 +91,9 @@ export class PathTracePass {
 
   triangleCount = 0;
   lightCount = 0;
+  private staticTriangles = 0;
+  private instanceCount = 0;
+  private instanceBase = 0;
 
   constructor(device: GPUDevice) {
     this.device = device;
@@ -194,14 +198,34 @@ export class PathTracePass {
     this.lightBuffer = b.lights;
     this.casterBuffer = b.casters;
     this.casterData = scene.casters;
+    this.staticTriangles = scene.staticTriangleCount;
+    this.instanceCount = scene.instances.length;
+    this.instanceBase = scene.instanceBase;
     this.sceneBounds = scene.triangleCount > 0 ? probeBounds(scene.triangles, scene.triangleCount, TRIANGLE_FLOATS) : null;
-    const n = scene.bvhNodes;
-    this.fullBounds = scene.triangleCount > 0 ? new Float32Array([n[0], n[1], n[2], n[4], n[5], n[6]]) : null;
+    this.fullBounds = scene.triangleCount > 0 ? scene.bounds.slice() : null;
     this.lightPower = scene.lightPower;
     this.uploadMaterials(scene.materials);
     this.triangleCount = scene.triangleCount;
     this.lightCount = scene.lightCount;
     this.bindGroups.clear();
+  }
+
+  /**
+   * After Scene.update: upload the moved dynamic meshes' triangles, every
+   * instance record (motion resets to none once a mesh stops), and the glass
+   * bounding spheres the caustic photons aim at.
+   */
+  updateDynamic(scene: CompiledScene, ranges: [number, number][]): void {
+    if (!this.triangleBuffer || !this.bvhBuffer || this.instanceCount === 0) return;
+    const T = TRIANGLE_FLOATS * 4;
+    for (const [first, count] of ranges) {
+      this.device.queue.writeBuffer(this.triangleBuffer, first * T, scene.triangles.buffer, scene.triangles.byteOffset + first * T, count * T);
+    }
+    const N = BVH_NODE_FLOATS * 4;
+    this.device.queue.writeBuffer(this.bvhBuffer, this.instanceBase * N, scene.bvhNodes.buffer, scene.bvhNodes.byteOffset + this.instanceBase * N, this.instanceCount * INSTANCE_NODES * N);
+    if (this.casterBuffer && scene.casters.byteLength <= this.casterBuffer.size) this.device.queue.writeBuffer(this.casterBuffer, 0, scene.casters);
+    this.casterData = scene.casters;
+    this.fullBounds = scene.bounds.slice();
   }
 
   uploadMaterials(data: Float32Array<ArrayBuffer>): void {
@@ -450,6 +474,7 @@ export class PathTracePass {
     F.set(env.atmosphere ? env.nightSky : [0, 0, 0], 48); U[51] = env.atmosphere ? 1 : 0;
     U[52] = settings.blueNoise ? BLUE_NOISE_DIMS : 0;
     U[53] = settings.primaryVisibility === 'raster' ? 1 : 0;
+    U[56] = this.instanceCount; U[57] = this.instanceBase; U[58] = this.staticTriangles;
     F[54] = this.jitter[0]; F[55] = this.jitter[1];
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
     return photons;

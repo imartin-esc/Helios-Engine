@@ -26,10 +26,13 @@ export const CAUSTIC_SCALE = 4096;
  *
  * Outputs per frame (accumulation happens in the temporal pass):
  *   current[pixel]           = (mean radiance of this frame's samples, spp)
- *   gbuffer[pixel * 3 + 0]   = (world position, view depth; depth < 0 = sky)
- *   gbuffer[pixel * 3 + 1]   = (shading normal facing the camera, material index; -1 = sky)
- *   gbuffer[pixel * 3 + 2]   = (demodulation albedo, denoise filter scale 0..1; negative = seen
+ *   gbuffer[pixel * 4 + 0]   = (world position, view depth; depth < 0 = sky)
+ *   gbuffer[pixel * 4 + 1]   = (shading normal facing the camera, material index; -1 = sky)
+ *   gbuffer[pixel * 4 + 2]   = (demodulation albedo, denoise filter scale 0..1; negative = seen
  *                               through refracting glass, see writeGBuffer)
+ *   gbuffer[pixel * 4 + 3]   = (previous-frame world position, 1) on moving meshes, else 0;
+ *                               w = 2 on moving mirrors and smooth glass: where their surface
+ *                               point was (the G-buffer position is what they show)
  * Behind smooth glass and mirrors the G-buffer describes the surface seen
  * through them (primary surface replacement), not the glass itself.
  * The G-buffer comes from an un-jittered ray through the pixel centre so that
@@ -745,10 +748,11 @@ const PSR_MAX_DEPTH: u32 = 6u;
 const PSR_ID_BASE: f32 = 4096.0;
 const PSR_SKY: f32 = 4095.0;
 /**
- * Raster lighting's glass (id PSR_ID_BASE·(glass + 1) + PSR_SCREEN_GLASS):
- * shows a screen-space image of what is behind it, which moves with no
- * surface's motion, so the temporal pass keeps no history there while
- * anything moves (see temporal.wgsl.ts).
+ * Glass and mirrors whose image moves with no surface (id
+ * PSR_ID_BASE·(material + 1) + PSR_SCREEN_GLASS): raster lighting's glass
+ * (a screen-space image of what is behind it) and glass or mirrors that move.
+ * The temporal pass keeps only a few frames of history there while anything
+ * moves (see temporal.wgsl.ts).
  */
 const PSR_SCREEN_GLASS: f32 = 4094.0;
 /** Set by rasterMain: the G-buffer describes glass by its own surface. */
@@ -833,7 +837,13 @@ fn fixTerminator(dir: vec3f, ng: vec3f, transmit: bool) -> vec3f {
 }
 
 fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
-  let o = pixel * 3u;
+  let o = pixel * GBUFFER_STRIDE;
+  // Motion: only a surface seen directly that moves gets a previous position (w = 1).
+  gbuffer[o + 3u] = vec4f(0.0);
+  // The first surface belongs to a moving mesh (a moving mirror or glass, if
+  // the chain continues), and where that surface point was last frame.
+  var firstMoving = false;
+  var firstPrevious = vec3f(0.0);
   var ro = frame.camPos;
   var rd = rd0;
   var dist = 0.0;
@@ -874,6 +884,11 @@ fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
           gbuffer[o + 1u] = vec4f(glassNormal, PSR_ID_BASE * (glassMat + 1.0) + PSR_SKY);
         }
         gbuffer[o + 2u] = vec4f(max(tint, vec3f(0.02)), select(1.0, -1.0, refracted));
+        if (firstMoving) {
+          // Sky in a moving mirror or glass: as below.
+          gbuffer[o + 1u].w = PSR_ID_BASE * (select(firstMat, glassMat, refracted) + 1.0) + PSR_SCREEN_GLASS;
+          gbuffer[o + 3u] = vec4f(firstPrevious, 2.0);
+        }
       }
       return;
     }
@@ -886,10 +901,23 @@ fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
     // Glossy (rougher) metal is deliberately left out: tracking a blurry
     // reflection by the exact surface it shows splits it into hard-edged
     // patches. Its history is kept honest by variance clipping instead.
-    if (screenSpaceGlass && transmissive && firstMat < 0.0) {
+    // Glass that shows an image moving with no surface: raster lighting's
+    // screen-space glass, and rough glass on a moving mesh. Describe it by its
+    // own surface with the short-history code (see PSR_SCREEN_GLASS). Smooth
+    // mirrors and glass that move go through the chain below instead (the
+    // denoiser then filters the reflected surface) and get the code at the end.
+    let movingFirst = firstMat < 0.0 && hit.tri >= frame.numStaticTris;
+    if (firstMat < 0.0 && depth == 0u) {
+      firstMoving = movingFirst;
+      if (movingFirst) { firstPrevious = previousPosition(hit.tri, s.p); }
+    }
+    if (firstMat < 0.0 && ((screenSpaceGlass && transmissive) || (movingFirst && transmissive && roughness > PSR_MAX_ROUGHNESS))) {
+      // On a moving mesh: reproject by its surface's motion (w = 1), with the
+      // short, tightly clipped history its id's remainder asks for.
+      if (movingFirst) { gbuffer[o + 3u] = vec4f(firstPrevious, 1.0); }
       gbuffer[o] = vec4f(s.p, hit.t * dot(rd, frame.camForward));
       gbuffer[o + 1u] = vec4f(s.ns, PSR_ID_BASE * (f32(s.mat) + 1.0) + PSR_SCREEN_GLASS);
-      gbuffer[o + 2u] = vec4f(1.0, 1.0, 1.0, clamp(roughness * 2.0, 0.15, 1.0));
+      gbuffer[o + 2u] = vec4f(select(max(mat.baseColor.rgb, vec3f(0.02)), vec3f(1.0), transmissive), clamp(roughness * 2.0, 0.1, 1.0));
       return;
     }
     let mirrorLike = metallic > 0.9 && !transmissive && roughness <= PSR_MAX_ROUGHNESS;
@@ -956,6 +984,7 @@ fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
       gbuffer[o] = vec4f(s.p, hit.t * dot(rd, frame.camForward));
       gbuffer[o + 1u] = vec4f(s.ns, f32(s.mat));
       gbuffer[o + 2u] = vec4f(albedo, filterScale);
+      if (hit.tri >= frame.numStaticTris) { gbuffer[o + 3u] = vec4f(previousPosition(hit.tri, s.p), 1.0); }
     } else {
       // Seen through glass/mirrors: virtual position and normal in the unfolded world.
       // Curved mirrors form their image much closer (mirror equation).
@@ -972,6 +1001,17 @@ fn writeGBuffer(pixel: u32, rd0: vec3f, firstVis: u32) {
         // which keeps image edges.
         gbuffer[o] = vec4f(glassPos, glassDepth);
         gbuffer[o + 1u] = vec4f(glassNormal, PSR_ID_BASE * (glassMat + 1.0) + f32(s.mat));
+      }
+      if (firstMoving) {
+        // A moving mirror or glass: found through the reflected point (as if
+        // the mirror stood still) its history would land in the wrong place.
+        // Reproject it with the mirror surface's own motion instead (w = 2:
+        // its outline, and what a point on it reflects, move with it), keep
+        // only a short, tightly clipped history (the id's remainder, see
+        // PSR_SCREEN_GLASS); the reflected surface still guides the denoiser.
+        let group = select(firstMat, glassMat, refracted);
+        gbuffer[o + 1u].w = PSR_ID_BASE * (group + 1.0) + PSR_SCREEN_GLASS;
+        gbuffer[o + 3u] = vec4f(firstPrevious, 2.0);
       }
       let fs = max(filterScale, 1e-3);
       gbuffer[o + 2u] = vec4f(max(albedo * tint, vec3f(0.02)), select(fs, -fs, refracted));
@@ -1171,7 +1211,26 @@ fn probeIrradiance(p: vec3f, n: vec3f, wo: vec3f, dir: vec3f) -> vec3f {
     sum += irr.rgb * w;
     wsum += w;
   }
-  return select(vec3f(0.0), sum / wsum, wsum > 1e-8);
+  if (wsum > 1e-8) { return sum / wsum; }
+  // No live probe can see p (past the grid's edge, where the edge probes sit
+  // inside walls or under the ground): the open sky around dir, unshadowed,
+  // beats black.
+  return skyIrradianceAround(dir);
+}
+
+/** Cosine-weighted mean sky radiance around n (5 fixed directions): a crude, unshadowed ambient. */
+fn skyIrradianceAround(n: vec3f) -> vec3f {
+  let b = basisFromNormal(n);
+  var sum = skyRadiance(n);
+  var w = 1.0;
+  for (var k = 0u; k < 4u; k++) {
+    let a = f32(k) * (PI * 0.5);
+    // 60° off the normal: cos = 0.5.
+    let d = b * vec3f(cos(a) * 0.866, sin(a) * 0.866, 0.5);
+    sum += skyRadiance(normalize(d)) * 0.5;
+    w += 0.5;
+  }
+  return sum / w;
 }
 
 /**
@@ -1369,12 +1428,13 @@ fn sunSolidAngle() -> f32 {
   return TWO_PI * (1.0 - frame.sunCosAngle);
 }
 
-const SHADOW_TAPS: u32 = 8u;
+const SHADOW_TAPS: u32 = 12u;
 
 /**
  * Fraction of the sun visible from p (1 = lit), from the shadow-map cascade
- * covering p's view depth: 8 rotated Poisson taps, each a 2×2 hardware PCF,
- * a little over 3 texels wide. Points beyond the last cascade are lit.
+ * covering p's view depth: 12 rotated Vogel-disk taps, each a 2×2 hardware
+ * PCF, about 5 texels wide (soft enough to hide texel steps when a low sun
+ * stretches texels across the ground). Points beyond the last cascade are lit.
  */
 fn sunShadow(p: vec3f, ng: vec3f) -> f32 {
   if (cascades.enabled == 0u) { return 1.0; }
@@ -1383,9 +1443,13 @@ fn sunShadow(p: vec3f, ng: vec3f) -> f32 {
   while (c + 1u < cascades.count && depth > cascades.splits[c]) { c++; }
   if (depth > cascades.splits[cascades.count - 1u]) { return 1.0; }
   // Push the lookup off the surface towards the sun (normal offset), so a
-  // surface does not shadow itself.
+  // surface does not shadow itself. The more the sun grazes the surface, the
+  // more depth changes across the filter's footprint, so the further it goes
+  // (a low sun on flat ground otherwise darkens whole cascades: shadow acne).
   let n = select(-ng, ng, dot(ng, frame.sunDir) >= 0.0);
-  let q = vec4f(p + n * (cascades.texelWorld[c] * 1.5), 1.0);
+  let cosL = clamp(dot(n, frame.sunDir), 0.05, 1.0);
+  let slope = sqrt(1.0 - cosL * cosL) / cosL;
+  let q = vec4f(p + n * (cascades.texelWorld[c] * (1.5 + min(2.0 * slope, 12.0))), 1.0);
   let uv = vec2f(dot(cascades.rows[c * 3u], q), dot(cascades.rows[c * 3u + 1u], q));
   let z = dot(cascades.rows[c * 3u + 2u], q);
   if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || z > 1.0) { return 1.0; }
@@ -1395,7 +1459,7 @@ fn sunShadow(p: vec3f, ng: vec3f) -> f32 {
   var lit = 0.0;
   for (var k = 0u; k < SHADOW_TAPS; k++) {
     // Vogel disk: evenly spread taps.
-    let r = sqrt((f32(k) + 0.5) / f32(SHADOW_TAPS)) * 1.6;
+    let r = sqrt((f32(k) + 0.5) / f32(SHADOW_TAPS)) * 2.5;
     let th = f32(k) * 2.39996323;
     let o = rot * vec2f(cos(th), sin(th)) * r * texel;
     lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + o, i32(c), z);

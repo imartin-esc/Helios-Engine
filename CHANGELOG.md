@@ -285,6 +285,32 @@ How to use this file:
   - Limits: glass blocks the sun fully in the shadow map (caustic photons add
     the focused light back, but sunlight through large windows is lost);
     rough reflections are soft (probes).
+- **Moving objects** (`Mesh.dynamic`): dynamic meshes get their own BVH in
+  object space, built once per geometry, and rays test them one by one after
+  the static BVH. Moving one rewrites only its own triangles and an instance
+  record; nothing is rebuilt. A static mesh that moves after the first frame
+  becomes dynamic by itself (one rebuild); set `dynamic = true` up front to
+  skip that. Fine for tens of moving objects (many would want a top-level BVH).
+  - Motion vectors: the G-buffer now holds where each surface point was last
+    frame (a fourth vec4 per pixel), so the temporal pass reprojects moving
+    objects along their own motion, even with the camera still. Pixels they
+    leave are checked like disocclusions (no trails), and the scene counts as
+    changed lighting (moving shadows). Moving glass and mirrors keep only a
+    few frames of history, tightly clipped, since what they show does not
+    move with them, and reproject it by their own surface's motion (which
+    carries their outline and, near enough, their reflection; going through
+    the reflected point, as for still mirrors, smeared their reflection and
+    rims). Smooth ones are still denoised as the surface they reflect or
+    refract, so their reflections stay clean while they move.
+  - `Scene.update(compiled)` rebakes moved dynamic meshes; the renderer calls
+    it every frame and uploads only what moved.
+  - Measured in the new example: rendering identical to the same meshes
+    static (0.78% vs 0.77% between two static runs); build 2 ms instead of
+    27 ms; no extra CPU time per frame while moving; with history, moving
+    pixels are as clean as or cleaner than single frames (glass 0.061 vs
+    0.066, mirror 0.035 vs 0.045, lamp 0.052 vs 0.174).
+  - Example: **Moving objects** (orbiting plastic, gold and glass balls, a
+    spinning mirror cube and a swinging lamp; speed slider).
 - **Automatic quality** (`quality: 'auto'`, `engine.setQuality('auto')`,
   `autoQuality: { targetFps, maxPreset, minPreset }`): the engine starts from
   a guess for the device (Low on phones and software adapters, Medium
@@ -412,6 +438,14 @@ How to use this file:
   pass now gives sky pixels a variance estimate.
 
 ### Fixed
+
+- Raster lighting: a low sun no longer darkens whole areas of flat ground
+  (shadow acne; the normal offset now grows with the sun's grazing angle),
+  and shadow edges are softer (12 taps over ~5 texels instead of 8 over ~3),
+  hiding the texel steps a low sun stretches across the ground.
+- Probe lookups past the probe grid's edge, where every nearby probe sits
+  inside a wall or under the ground, fall back to the sky's light instead of
+  black.
 
 - **Bloom no longer lingers after the sun goes behind an edge.** Pixels next
   to the sun get a few anti-aliasing samples of the sun disk itself, which is

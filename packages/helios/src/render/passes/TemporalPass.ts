@@ -18,6 +18,8 @@ export interface TemporalFrame {
   cameraMoved: boolean;
   /** Lighting changed (environment animated): keep history but cap it like camera motion. */
   lightingChanged: boolean;
+  /** Dynamic meshes moved this frame (every pixel's history is checked). */
+  sceneMoved: boolean;
   /** Discard all history (scene/settings changed or first frame). */
   reset: boolean;
   /** History cap in samples while the camera moves. */
@@ -62,6 +64,7 @@ export class TemporalPass {
     U[16] = fb.width;
     U[17] = fb.height;
     U[18] = f.lightingChanged ? 1 : 0;
+    U[19] = f.sceneMoved ? 1 : 0;
     F[20] = f.pixelAngle;
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
 

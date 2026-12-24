@@ -150,6 +150,24 @@ Design rules that keep that path open:
    so a future adaptive-quality controller can change them each frame.
 4. **No global state.** Several `Renderer`s can share one `GPUContext`.
 
+## Moving objects
+
+Meshes are static (baked into one world-space BVH, rebuilt only when the
+static set changes) or dynamic (`Mesh.dynamic`, or automatically once a
+static mesh moves). Each dynamic mesh's geometry gets an object-space BVH,
+built once and shared by its instances; its triangles sit in their own block
+of the world-space triangle buffer, after the static ones, and an instance
+record in the BVH buffer holds its world box, world→object and
+current→previous-frame rows (`INSTANCE_NODES` in scene/Scene.ts). Rays
+traverse the static BVH, then each instance whose world box they cross, with
+box tests in object space and triangle tests in world space (the same t in
+both). Moving a mesh rebakes its triangle block and record (`Scene.update`).
+
+The G-buffer's fourth vec4 holds each pixel's previous world position for
+surfaces of moving meshes; the temporal pass reprojects them with it, checks
+every pixel's history when anything moved (no trails), and keeps only a few
+frames on moving glass and mirrors.
+
 ## Towards the hybrid pipeline
 
 Primary visibility is rasterised already (`primaryVisibility: 'raster'`, the
@@ -197,7 +215,7 @@ in front of it. Then, in one compute pass (`raster-lighting`):
 2. `rasterAO`: screen-space ambient occlusion (4 directions × 4 steps within a
    radius of 0.35 probe spacings), for creases the probes are too coarse for.
 3. `rasterMain`: sun from cascaded shadow maps (`ShadowPass`: 3 cascades fitted
-   to the view, texel-snapped, 8-tap rotated PCF), lamps from one traced shadow
+   to the view, texel-snapped, 12-tap rotated PCF, slope-scaled normal offset), lamps from one traced shadow
    ray, bounce light from the probes × AO, the sky and clouds, single-scatter
    fog. Smooth mirrors trace their reflection (up to 3).
 4. A mip chain of the opaque image, then `rasterGlass`: the refracted ray is

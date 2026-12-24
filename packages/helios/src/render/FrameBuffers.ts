@@ -1,3 +1,4 @@
+import { GBUFFER_VEC4S } from '../shaders/common.wgsl.ts';
 /**
  * Per-pixel GPU buffers shared by the frame's passes, sized to the internal
  * render resolution. G-buffer and history are double-buffered (current/previous)
@@ -9,7 +10,7 @@ export class FrameBuffers {
   readonly height: number;
   /** This frame's path traced radiance (vec4: rgb, spp). */
   readonly current: GPUBuffer;
-  /** G-buffers [even frame, odd frame] (3 x vec4 per pixel). */
+  /** G-buffers [even frame, odd frame] (GBUFFER_VEC4S = 4 vec4 per pixel, see shaders/common.wgsl.ts). */
   readonly gbuffer: [GPUBuffer, GPUBuffer];
   /** Accumulated history [even, odd] (2 x vec4 per pixel). */
   readonly history: [GPUBuffer, GPUBuffer];
@@ -30,7 +31,7 @@ export class FrameBuffers {
       // COPY_SRC everywhere so any stage can be read back for debugging and tests.
       device.createBuffer({ label, size: pixels * 16 * vec4PerPixel, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | extra });
     this.current = make('current', 1);
-    this.gbuffer = [make('gbuffer-0', 3), make('gbuffer-1', 3)];
+    this.gbuffer = [make('gbuffer-0', GBUFFER_VEC4S), make('gbuffer-1', GBUFFER_VEC4S)];
     this.history = [make('history-0', 2), make('history-1', 2)];
     this.filter = [make('filter-0', 1), make('filter-1', 1)];
     this.output = make('output', 1, GPUBufferUsage.COPY_SRC);

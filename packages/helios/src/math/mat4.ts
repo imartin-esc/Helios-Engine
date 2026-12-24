@@ -89,6 +89,15 @@ export const mat4 = {
     return out;
   },
 
+  /** Inverse of an affine matrix (rotation/scale/shear + translation). */
+  invertAffine(m: Mat4): Mat4 {
+    const n = mat4.normalMatrix(m); // inverse-transpose of the 3x3
+    const out = mat4.identity();
+    for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) out[c * 4 + r] = n[r * 3 + c];
+    for (let r = 0; r < 3; r++) out[12 + r] = -(out[r] * m[12] + out[4 + r] * m[13] + out[8 + r] * m[14]);
+    return out;
+  },
+
   transformNormal(n3: Float32Array, n: Vec3): Vec3 {
     const x = n3[0] * n[0] + n3[3] * n[1] + n3[6] * n[2];
     const y = n3[1] * n[0] + n3[4] * n[1] + n3[7] * n[2];
