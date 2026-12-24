@@ -215,21 +215,53 @@ function dayCycleControls(engine: Engine, cycle: DayCycleOptions): { sliders: Sl
   return { sliders, rows };
 }
 
+const HUD_HIDDEN_KEY = 'helios-examples-hud-hidden';
+
+/**
+ * The panel's Hide button (and the H key) collapse it to a small Settings
+ * button, for an unobstructed view. The choice is remembered across pages.
+ */
+function setupHudToggle(hud: HTMLElement): void {
+  const button = hud.querySelector<HTMLButtonElement>('.hud-toggle')!;
+  const apply = (hidden: boolean) => {
+    hud.classList.toggle('collapsed', hidden);
+    button.textContent = hidden ? 'Settings' : 'Hide';
+    button.title = hidden ? 'Show the panel (H)' : 'Hide the panel (H)';
+    button.setAttribute('aria-expanded', String(!hidden));
+  };
+  const set = (hidden: boolean) => {
+    apply(hidden);
+    try { localStorage.setItem(HUD_HIDDEN_KEY, hidden ? '1' : '0'); } catch { /* storage unavailable */ }
+  };
+  let stored = false;
+  try { stored = localStorage.getItem(HUD_HIDDEN_KEY) === '1'; } catch { /* storage unavailable */ }
+  apply(stored);
+  button.addEventListener('click', () => set(!hud.classList.contains('collapsed')));
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'KeyH' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t instanceof HTMLInputElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement) return;
+    set(!hud.classList.contains('collapsed'));
+  });
+}
+
 function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement[] = []): void {
   const hud = document.createElement('div');
   hud.className = 'hud';
   hud.innerHTML = `
+    <button type="button" class="hud-toggle" aria-expanded="true" title="Hide the panel (H)">Hide</button>
     <h1></h1>
     <div class="sub"></div>
     <div class="stats"></div>
     <div data-top></div>
     <hr>
     <div data-sliders></div>
-    <div class="hint">Drag to orbit · right-drag / shift-drag to pan · wheel to zoom<br>WASD fly · Q/E down/up · arrow keys look · Shift faster${opts.dayCycle ? ' · P pause sun' : ''}<br><a href="../">← all examples</a> · Helios v${VERSION}</div>
+    <div class="hint">Drag to orbit · right-drag / shift-drag to pan · wheel to zoom<br>WASD fly · Q/E down/up · arrow keys look · Shift faster${opts.dayCycle ? ' · P pause sun' : ''} · H hide panel<br><a href="../">← all examples</a> · Helios v${VERSION}</div>
   `;
   hud.querySelector('h1')!.textContent = opts.title;
   hud.querySelector('.sub')!.textContent = opts.description;
   document.body.append(hud);
+  setupHudToggle(hud);
   const refreshers: (() => void)[] = [];
 
   // Quality preset + reprojection toggle

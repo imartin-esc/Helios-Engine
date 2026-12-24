@@ -303,6 +303,10 @@ How to use this file:
 
 ### Changed
 
+- Examples: a *Hide* button (or the H key) collapses the settings panel to a
+  small *Settings* button for an unobstructed view; the choice is remembered
+  across examples. Long stats lines wrap instead of running past the panel.
+
 - **`Engine.create` defaults to `quality: 'auto'`** (was `'high'`). Pass a
   preset to keep a fixed one. The examples start on Auto too.
 
