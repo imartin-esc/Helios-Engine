@@ -4,7 +4,8 @@
  */
 export { VERSION } from './version.ts';
 
-export { Engine, type EngineOptions, type FrameCallback } from './core/Engine.ts';
+export { Engine, type EngineOptions, type FrameCallback, type QualityCallback } from './core/Engine.ts';
+export { type AutoQualityOptions } from './core/AutoQuality.ts';
 export { GPUContext, WebGPUUnsupportedError, type GPUContextOptions } from './core/GPUContext.ts';
 
 export { Renderer, type RenderStats } from './render/Renderer.ts';

@@ -285,11 +285,26 @@ How to use this file:
   - Limits: glass blocks the sun fully in the shadow map (caustic photons add
     the focused light back, but sunlight through large windows is lost);
     rough reflections are soft (probes).
+- **Automatic quality** (`quality: 'auto'`, `engine.setQuality('auto')`,
+  `autoQuality: { targetFps, maxPreset, minPreset }`): the engine starts from
+  a guess for the device (Low on phones and software adapters, Medium
+  otherwise), measures GPU time per frame and settles on the highest preset
+  that holds the target frame rate (60 fps by default; Ultra only if
+  `maxPreset` allows). Afterwards it steps down only if frames stay well over
+  budget, and recalibrates for a new scene or window size.
+  `engine.quality`, `engine.activePreset`, `engine.autoQuality` and
+  `engine.onQualityChange(cb)` report what it chose; `RenderStats.gpuTimings`
+  counts GPU timing readings. Examples: *Auto (High)* in the quality menu.
+  On an RTX-class GPU the Cornell box and Sponza settle on High in about a
+  second; with a 240 fps target Sponza drops to Low without bouncing back.
 - **GPU timings per pass**: `RenderStats.gpuPassMs` (milliseconds per pass
   label, from timestamp queries) and `gpuFrameMs`, when the device supports
   `timestamp-query`. The examples show the GPU time and the costliest passes.
 
 ### Changed
+
+- **`Engine.create` defaults to `quality: 'auto'`** (was `'high'`). Pass a
+  preset to keep a fixed one. The examples start on Auto too.
 
 - **Low uses raster lighting** (see Added) instead of path tracing one bounce.
 

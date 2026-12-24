@@ -19,6 +19,8 @@ export class GpuTimer {
   latest: Record<string, number> = {};
   /** Sum of `latest` (GPU time of the timed passes, ignoring gaps between them). */
   totalMs = 0;
+  /** Number of frames timed so far (tells a fresh reading from a repeated one). */
+  readings = 0;
 
   constructor(device: GPUDevice) {
     if (!device.features.has('timestamp-query')) return;
@@ -76,6 +78,7 @@ export class GpuTimer {
         });
         this.latest = out;
         this.totalMs = total;
+        this.readings++;
         this.pending = false;
       },
       () => {

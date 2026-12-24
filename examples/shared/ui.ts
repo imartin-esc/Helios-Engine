@@ -19,7 +19,8 @@ export interface ExampleOptions {
   description: string;
   scene: Scene;
   camera: Camera;
-  quality?: QualityPreset;
+  /** Default 'auto': the engine picks a preset from measured frame times. */
+  quality?: QualityPreset | 'auto';
   /** Example-specific sliders shown above the renderer settings. */
   controls?: SliderDef[];
   /** Animate the sun through the day (needs scene.environment with a sun). */
@@ -42,7 +43,7 @@ export async function runExample(opts: ExampleOptions): Promise<Engine | null> {
   const canvas = document.querySelector<HTMLCanvasElement>('canvas#view')!;
   let engine: Engine;
   try {
-    engine = await Engine.create(canvas, { scene: opts.scene, camera: opts.camera, quality: opts.quality ?? 'high' });
+    engine = await Engine.create(canvas, { scene: opts.scene, camera: opts.camera, quality: opts.quality ?? 'auto' });
   } catch (err) {
     showError(err);
     return null;
@@ -124,7 +125,7 @@ const INFO = {
   autoExposure:
     'Meter what is in view and adjust exposure automatically, like your eyes or a camera: shaded interiors brighten, though they still look darker than daylight. Off keeps a fixed exposure, so dusk and night go properly dark. The Exposure slider still applies on top.',
   quality:
-    'Loads a preset for all renderer settings below. Low suits integrated GPUs and laptops, High an RTX 4070-class GPU, Ultra is for reference-quality stills. You can still adjust any setting afterwards.',
+    'Loads a preset for all renderer settings below. Auto (the default) measures how long your GPU takes per frame and picks the highest preset that holds 60 fps, stepping down if a heavier view needs it. Low suits integrated GPUs and laptops, High an RTX 4070-class GPU, Ultra is for reference-quality stills. You can still adjust any setting afterwards (pick a preset first, or Auto may change it).',
   blueNoise:
     'Spread the random numbers of neighbouring pixels evenly (blue noise) instead of independently (white noise). Each frame has the same amount of noise, but finer grained, so it looks smoother and the denoiser cleans it up better, especially while moving. Turn it off to compare.',
   giProbes:
@@ -234,16 +235,25 @@ function buildPanel(engine: Engine, opts: ExampleOptions, extraRows: HTMLElement
   // Quality preset + reprojection toggle
   const top = hud.querySelector<HTMLDivElement>('[data-top]')!;
   const quality = document.createElement('select');
-  for (const q of ['low', 'medium', 'high', 'ultra']) {
+  const title = (q: string) => q[0].toUpperCase() + q.slice(1);
+  for (const q of ['auto', 'low', 'medium', 'high', 'ultra']) {
     const o = document.createElement('option');
     o.value = q;
-    o.textContent = q[0].toUpperCase() + q.slice(1);
+    o.textContent = title(q);
     quality.append(o);
   }
-  quality.value = opts.quality ?? 'high';
+  const autoOption = quality.options[0];
+  quality.value = engine.quality ?? 'auto';
   quality.addEventListener('change', () => {
-    engine.setQuality(quality.value as QualityPreset);
+    engine.setQuality(quality.value as QualityPreset | 'auto');
     refreshers.forEach((r) => r());
+  });
+  // Auto shows the preset it chose; the sliders follow every change it makes.
+  const showAuto = () => (autoOption.textContent = engine.activePreset ? `Auto (${title(engine.activePreset)})` : 'Auto');
+  showAuto();
+  engine.onQualityChange(() => {
+    showAuto();
+    if (engine.quality === 'auto') refreshers.forEach((r) => r());
   });
   const reproject = document.createElement('input');
   reproject.type = 'checkbox';

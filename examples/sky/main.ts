@@ -52,7 +52,6 @@ runExample({
   description: 'Physically based atmosphere and volumetric clouds, with a sun that moves through a summer day. God rays, bloom and lens flare around the sun; raise the fog for path-traced light shafts through the colonnade.',
   scene,
   camera,
-  quality: 'high',
   dayCycle: { startHours: 17.2, secondsPerDay: 300, sun: SUN },
   controls: [
     {

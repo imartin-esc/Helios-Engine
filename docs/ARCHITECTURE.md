@@ -220,12 +220,24 @@ Low, and updating only part of the probes per frame on slow GPUs.
 
 ## Scalability levers (fast to slow GPUs)
 
+`Engine` quality `'auto'` (the default) chooses among the presets: it starts
+from a guess (Low on phones and software adapters, Medium otherwise), then
+measures GPU time per frame (timestamp queries; frames that are converged and
+no longer traced are ignored). While calibrating it steps up when a frame
+takes under 40% of the budget (85% of 1/targetFps) and down when it is over,
+never climbing back above a preset that was too slow; then it only steps down,
+on frames 25% over budget for about 90 readings. A new scene or canvas size
+recalibrates. Ultra is never chosen by default (`maxPreset`). Without
+timestamp queries only stepping down works (the frame interval is capped by
+the display).
+
 | Lever                    | Where                                | Effect                               |
 | ------------------------ | ------------------------------------ | ------------------------------------ |
 | `resolutionScale`        | RenderSettings                       | Quadratic cost; upscaled in present  |
 | `samplesPerPixel`        | RenderSettings                       | Linear cost per frame                |
 | `maxBounces` / RR depth  | RenderSettings                       | Path length                          |
 | `maxSamples`             | RenderSettings                       | Stops work once converged            |
+| quality `'auto'`         | Engine (core/AutoQuality.ts)         | Picks the preset from GPU frame times |
 | `maxPixelRatio`          | RenderSettings                       | Caps the HiDPI backing store         |
 | `primaryVisibility`      | RenderSettings                       | Raster first hit: saves 2 rays/pixel |
 | `giProbes` / `probeRays` | RenderSettings                       | Bounce light from probes: fewer bounces |

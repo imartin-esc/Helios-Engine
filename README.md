@@ -23,7 +23,7 @@ already uses the module layout the hybrid pipeline will build on. See
 - glTF 2.0 loader (.glb / .gltf)
 - Orbit/pan/zoom mouse controls plus a WASD/QE + arrow-key fly camera
 - Temporal reprojection plus an SVGF-style denoiser, so the image stays clean while the camera moves and converges to the unbiased reference when it stops
-- `low` / `medium` / `high` / `ultra` quality presets, with every knob adjustable at runtime
+- `low` / `medium` / `high` / `ultra` quality presets, with every knob adjustable at runtime, and `auto` (the default), which measures GPU frame times and picks the highest preset that holds 60 fps
 - Bloom, god rays, lens flare and vignette; ACES tonemapping, exposure, and internal resolution scaling
 
 ## Quick start
@@ -78,7 +78,7 @@ const model = await loadGLTF('/models/helmet.glb');
 scene.add(...model.meshes);
 
 const camera = new Camera({ position: [0, 2, 6], target: [0, 1, 0], fov: 40, bloom: 0.04, godRays: 0.8, lensFlare: 0.4, vignette: 0.4 });
-const engine = await Engine.create(document.querySelector('canvas')!, { scene, camera, quality: 'high' });
+const engine = await Engine.create(document.querySelector('canvas')!, { scene, camera }); // quality: 'auto' by default
 new OrbitControls(camera, engine.renderer.canvas);
 const fly = new FlyControls(camera); // WASD / QE / arrow keys
 engine.onFrame((dt) => fly.update(dt));

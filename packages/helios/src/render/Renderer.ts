@@ -39,6 +39,8 @@ export interface RenderStats {
   gpuPassMs: Record<string, number>;
   /** Sum of gpuPassMs: GPU time of a frame (0 when not available). */
   gpuFrameMs: number;
+  /** Frames timed so far: changes when gpuPassMs / gpuFrameMs hold a new reading. */
+  gpuTimings: number;
 }
 
 /** Auto exposure never brightens more than this (EV), so night still looks like night. */
@@ -158,6 +160,7 @@ export class Renderer {
       autoExposureEV: this.autoEV ?? 0,
       gpuPassMs: { ...this.timer.latest },
       gpuFrameMs: this.timer.totalMs,
+      gpuTimings: this.timer.readings,
     };
   }
 
